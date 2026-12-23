@@ -26,3 +26,5 @@ govern
 
 # crush workspace
 .crush/
+
+megalinter-reports/

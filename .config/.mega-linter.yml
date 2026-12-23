@@ -1,0 +1,34 @@
+# Configuration file for MegaLinter
+#
+# See all available variables at https://megalinter.io/latest/config-file/ and in
+# linters documentation
+#
+# MegaLinter only finds this file because .github/workflows/megalinter.yaml sets
+# MEGALINTER_CONFIG.
+---
+# look for linter config files (.cspell.json, .jscpd.json, .yamllint.yml, ...) here
+# instead of the default .github/linters
+LINTER_RULES_PATH: .config
+
+# the workflow only has read access to the repo, so it couldn't commit fixes anyway
+APPLY_FIXES: none
+
+SHOW_ELAPSED_TIME: true
+
+DISABLE_LINTERS:
+  - SPELL_CSPELL
+
+# GO_GOLANGCI_LINT - megalinter is running an older version of go that breaks golangci-lint
+DISABLE_ERRORS_LINTERS:
+  - COPYPASTE_JSCPD
+  - REPOSITORY_TRIVY
+  - GO_GOLANGCI_LINT
+
+# GO_GOLANGCI_LINT_CLI_LINT_MODE: project
+GO_REVIVE_CLI_LINT_MODE: project
+
+# yes, I did put a fake slack token in my code... get over it
+REPOSITORY_SECRETLINT_DISABLE_ERRORS: true
+
+# laws files are Go templates, so they aren't valid YAML until they're rendered
+YAML_FILTER_REGEX_EXCLUDE: (examples/)
