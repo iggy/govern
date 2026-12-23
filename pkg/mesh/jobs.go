@@ -517,7 +517,7 @@ func utf8Boundary(data []byte) int {
 // before they get here; cleaning them as a rooted path means one that wasn't
 // still can't escape dir.
 func jobFile(dir, id, ext string) string {
-	return filepath.Join(dir, filepath.Clean("/"+id+ext))
+	return filepath.Join(dir, filepath.Clean("/"+id)+ext)
 }
 
 // writeJSONFile writes v atomically (temp file + rename).
