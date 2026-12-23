@@ -130,6 +130,7 @@ func (p *Package) IsInstalled() (bool, error) {
 
 // Install - install a package
 func (p *Package) Install() (string, error) {
+	var cmd *exec.Cmd
 	switch facts.Facts.Distro.Family {
 	case "alpine":
 		// setting versions on alpine is probably not something most people will be into
@@ -137,62 +138,41 @@ func (p *Package) Install() (string, error) {
 		log.Debug().Msgf("Installing on alpine: %s (%s)", p.Name, p.Version)
 		// the name and version get smooshed together for the exec
 		// i.e. apk add micro~=2
-		nameVer := fmt.Sprintf("%s%s", p.Name, p.Version)
-		cmd := exec.Command("apk", "add", nameVer)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		err := cmd.Run()
-		if err != nil {
-			log.Fatal().Err(err).Str("pkg", p.Name).Msg("Failed to cmd.Run apk add")
-		}
-		log.Debug().Str("stdout", out.String())
-		// TODO set version for return
+		cmd = exec.Command("apk", "add", fmt.Sprintf("%s%s", p.Name, p.Version))
 	case "debian":
 		log.Debug().Msgf("Installing on debian/ubuntu: %s (%s)", p.Name, p.Version)
-		cmd := exec.Command("apt-get", "install", "-y", p.Name)
-		var out bytes.Buffer
-		var errOut bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &errOut
-		err := cmd.Run()
-		stdOut := out.String()
-		stdErr := errOut.String()
-		if err != nil {
-			log.Fatal().Err(err).Str("stdout", stdOut).Str("stderr", stdErr).Msg("Failed to cmd.Run apt-get install")
-		}
-		log.Debug().Str("stdout", stdOut).Msg("stdout")
-
+		cmd = exec.Command("apt-get", "install", "-y", p.Name)
 	default:
-		log.Info().Msgf("Don't know how to install packages on distro: %s", facts.Facts.Distro.Family)
+		return "", fmt.Errorf("don't know how to install packages on distro family %q", facts.Facts.Distro.Family)
 	}
+
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s failed: %w: %s", cmd.Args[0], err, strings.TrimSpace(errOut.String()))
+	}
+	log.Debug().Str("stdout", out.String()).Msg("package install output")
+	// TODO set version for return
 	return "", nil
 }
 
 // Ensure - ensure a package is installed
-func (p *Package) Ensure(pretend bool) error {
+func (p *Package) Ensure(pretend bool) (Result, error) {
 	installed, err := p.IsInstalled()
 	if err != nil {
-		log.Debug().Err(err).Bool("pkg", installed).Msg("")
+		return Result{}, fmt.Errorf("package %s: checking installed state: %w", p.Name, err)
+	}
+	if installed {
+		return unchanged("package %s already installed", p.Name), nil
 	}
 	if pretend {
-		if installed {
-			log.Info().Msgf("Package already installed: %s (%s)", p.Name, p.Version)
-		} else {
-			log.Info().Msgf("Package would be installed: %s (%s)", p.Name, p.Version)
-		}
-	} else {
-		if installed {
-			log.Debug().Msgf("Package already installed: %s (%s)", p.Name, p.Version)
-		} else {
-			// this is the only spot we actually have to do anything other than log
-			log.Debug().Msgf("Package being installed: %s (%s)", p.Name, p.Version)
-			vers, err := p.Install()
-			if err != nil {
-				log.Fatal().Err(err).Msgf("Failed to pkg.Install(): %#v", p)
-			}
-			log.Debug().Msgf("Package installed with version: %s", vers)
-		}
+		return changed("package %s would be installed", p.Name), nil
 	}
-
-	return nil
+	vers, err := p.Install()
+	if err != nil {
+		return Result{}, fmt.Errorf("package %s: %w", p.Name, err)
+	}
+	log.Debug().Msgf("Package installed with version: %s", vers)
+	return changed("package %s installed", p.Name), nil
 }

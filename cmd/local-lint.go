@@ -55,7 +55,10 @@ Currently unimplemented
 		if directory != "" {
 			toParse = directory
 		}
-		sorted, err := laws.ParseFiles(toParse)
+		if toParse == "" {
+			log.Fatal().Msg("lint: must specify either --file or --directory")
+		}
+		sorted, err := laws.ParseFiles(toParse, localLawsOptions())
 		if err != nil {
 			log.Fatal().Msgf("lint: failed to process (%s): %v\n", toParse, err)
 		}

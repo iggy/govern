@@ -1,0 +1,41 @@
+---
+# Groups and users. Each law type lives under a state sub-key (groups.present,
+# users.present). Dependency edges use the 3-part form group::type::name.
+
+groups:
+  present:
+    - name: docker
+      gid: 102
+      # `before` makes this law run before another; the inverse of `after`
+      before:
+        - users::present::user1
+    - name: doesnotexist
+      gid: 7999
+
+users:
+  present:
+    - name: root
+      uid: 0
+      gid: 0
+      password: $6$4xlrW.ktAlXy5Bij$Gk/DsK7j42wxkT
+      homedir: /root
+
+    - name: user1
+      uid: 1000
+      gid: 1000
+      fullname: User One
+      password: $6$Ccin./oMwzPbnRCn$ZCfo6Q95G
+      homedir: /home/user1
+      shell: /usr/bin/fish
+      # run this user's law only after the fish package is installed
+      after:
+        - packages::installed::fish
+      # supplementary groups the user must be a member of
+      extra_groups:
+        - docker
+      # if these groups already exist, add the user to them, otherwise ignore
+      optional_groups:
+        - wheel
+        - mail
+        - docker
+        - sudo

@@ -31,6 +31,7 @@ package laws
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -74,84 +75,117 @@ func (s *Script) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-// Run - run the script
-func (s *Script) Run(pretend bool) error {
-	log.Trace().Interface("script", s).Msg("script run")
-
+// Ensure - satisfy the Law interface. The script's "desired state" is simply
+// that it has been run (or that one of its `creates` paths exists).
+func (s *Script) Ensure(pretend bool) (Result, error) {
+	for _, crts := range s.Creates {
+		if _, err := os.Stat(crts); err == nil {
+			return unchanged("script %s skipped: %s exists", s.Name, crts), nil
+		}
+	}
 	if pretend {
-		log.Info().Str("script", s.Script).Str("shell", s.Shell).Interface("s", s).Msg("Would run script")
-	} else {
-		log.Debug().Str("script", s.Script).Str("shell", s.Shell).Interface("s", s).Msg("Running script")
+		return changed("script %s would run", s.Name), nil
+	}
+	if err := s.Run(); err != nil {
+		return Result{}, fmt.Errorf("script %s: %w", s.Name, err)
+	}
+	return changed("script %s ran", s.Name), nil
+}
 
-		for _, crts := range s.Creates {
-			stat, err := os.Stat(crts)
-			if err == nil {
-				log.Debug().Str("creates", crts).Interface("stat", stat).Err(err).Msg("creates file already exists")
-				return nil
-			}
-		}
+// Run - run the script unconditionally
+func (s *Script) Run() error {
+	log.Debug().Str("script", s.Script).Str("shell", s.Shell).Interface("s", s).Msg("Running script")
 
-		// check if the script is a URL and download if so
-		_, err := url.ParseRequestURI(s.Script)
-		if err == nil {
-			log.Debug().Str("script", s.Script).Msg("script is a URL")
-			resp, err := http.Get(s.Script)
-			if err != nil {
-				log.Warn().Err(err).Msg("could not download script")
-				return err
-			}
-			defer resp.Body.Close()
-			outfile, err := os.Create("tmp.sh")
-			if err != nil {
-				log.Warn().Err(err).Msg("could not create tmp.sh")
-				return err
-			}
-			size, err := io.Copy(outfile, resp.Body)
-			if err != nil {
-				log.Warn().Err(err).Msg("could not download script")
-				return err
-			}
-			log.Debug().Int64("size", size).Msg("downloaded script")
-			if resp.StatusCode > 299 {
-				log.Warn().Err(err).Msg("could not download script")
-				return err
-			}
-			s.Script = "tmp.sh"
-		}
-
-		var stdOut, stdErr bytes.Buffer
-
-		cmd := exec.Command(s.Shell, s.Script)
-		cmd.Stdout = &stdOut
-		cmd.Stderr = &stdErr
-
-		if s.RunAs != "" {
-			ids := strings.Split(s.RunAs, ":")
-			uid, err := strconv.ParseUint(ids[0], 10, 32)
-			if err != nil {
-				log.Warn().Err(err).Msg("could not convert uid")
-				return err
-			}
-			gid, err := strconv.ParseUint(ids[1], 10, 32)
-			if err != nil {
-				log.Warn().Err(err).Msg("could not convert gid")
-				return err
-			}
-			cmd.SysProcAttr = &unix.SysProcAttr{
-				Credential: &syscall.Credential{
-					Uid: uint32(uid),
-					Gid: uint32(gid),
-				},
-			}
-		}
-
-		err = cmd.Run()
+	// `script` may be a URL (downloaded, then run as a file), a path to an
+	// existing file (run as a file), or an inline body (run with `-c`).
+	var shellArgs []string
+	switch {
+	case isScriptURL(s.Script):
+		log.Debug().Str("script", s.Script).Msg("script is a URL")
+		tmp, err := downloadScript(strings.TrimSpace(s.Script))
 		if err != nil {
-			log.Error().Err(err).Interface("script", s).Msg("failed to run script")
+			return err
 		}
-		log.Info().Str("stdErr", stdErr.String()).Interface("script", s).Msg("script stdErr")
-		log.Debug().Str("stdOut", stdOut.String()).Interface("script", s).Msg("script stdOut")
+		defer os.Remove(tmp)
+		shellArgs = append([]string{tmp}, s.Args...)
+	case isScriptFile(s.Script):
+		shellArgs = append([]string{s.Script}, s.Args...)
+	default:
+		// with -c, the next argument is $0, then $1...
+		shellArgs = append([]string{"-c", s.Script, s.Name}, s.Args...)
 	}
 
+	var stdOut, stdErr bytes.Buffer
+	cmd := exec.Command(s.Shell, shellArgs...)
+	cmd.Stdout = &stdOut
+	cmd.Stderr = &stdErr
+	cmd.Dir = s.WorkingDir
+	if len(s.Env) > 0 {
+		cmd.Env = append(os.Environ(), s.Env...)
+	}
+
+	if s.RunAs != "" {
+		uidStr, gidStr, ok := strings.Cut(s.RunAs, ":")
+		if !ok {
+			return fmt.Errorf("run_as %q must be uid:gid", s.RunAs)
+		}
+		uid, err := strconv.ParseUint(uidStr, 10, 32)
+		if err != nil {
+			return fmt.Errorf("run_as uid: %w", err)
+		}
+		gid, err := strconv.ParseUint(gidStr, 10, 32)
+		if err != nil {
+			return fmt.Errorf("run_as gid: %w", err)
+		}
+		cmd.SysProcAttr = &unix.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid: uint32(uid),
+				Gid: uint32(gid),
+			},
+		}
+	}
+
+	err := cmd.Run()
+	log.Debug().Str("stdOut", stdOut.String()).Str("stdErr", stdErr.String()).Str("script", s.Name).Msg("script output")
+	if err != nil {
+		return fmt.Errorf("running script: %w: %s", err, strings.TrimSpace(stdErr.String()))
+	}
 	return nil
+}
+
+func isScriptURL(script string) bool {
+	u, err := url.ParseRequestURI(strings.TrimSpace(script))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func isScriptFile(script string) bool {
+	if strings.ContainsAny(script, "\n") {
+		return false
+	}
+	fi, err := os.Stat(script)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// downloadScript fetches a script URL into a temp file and returns its path.
+func downloadScript(scriptURL string) (string, error) {
+	resp, err := http.Get(scriptURL)
+	if err != nil {
+		return "", fmt.Errorf("downloading script: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode > 299 {
+		return "", fmt.Errorf("downloading script: HTTP %d", resp.StatusCode)
+	}
+	out, err := os.CreateTemp("", "govern-script-*.sh")
+	if err != nil {
+		return "", fmt.Errorf("creating temp file for script: %w", err)
+	}
+	defer out.Close()
+	size, err := io.Copy(out, resp.Body)
+	if err != nil {
+		os.Remove(out.Name())
+		return "", fmt.Errorf("downloading script: %w", err)
+	}
+	log.Debug().Int64("size", size).Msg("downloaded script")
+	return out.Name(), nil
 }

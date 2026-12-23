@@ -163,7 +163,7 @@ func (osd *CephOSD) GetWALVolume() *CephLVMVolume {
 	return nil
 }
 
-func init() {
+func gatherCeph() {
 	volumes, err := GetCephLVMVolumes()
 	if err != nil {
 		log.Debug().Err(err).Msg("failed to get Ceph LVM volumes")

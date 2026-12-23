@@ -32,6 +32,7 @@ package facts
 
 import (
 	"os"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -43,15 +44,17 @@ import (
 //   other versions
 
 type facts struct {
-	Hostname    string
-	UID         int
-	EUID        int
-	GID         int
-	EGID        int
-	Groups      []int
-	PID         int
-	PPID        int
-	Environ     []string
+	Hostname string
+	UID      int
+	EUID     int
+	GID      int
+	EGID     int
+	Groups   []int
+	PID      int
+	PPID     int
+	// Environ is available to local templates but never serialized: the
+	// environment often holds secrets, and facts are sent over the mesh.
+	Environ     []string `json:"-" yaml:"-"`
 	SystemUUID  string
 	MemoryTotal uint64
 	InitSystem  string
@@ -63,10 +66,34 @@ type facts struct {
 	Ceph        CephFacts
 }
 
-// Facts holds facts about the system
+// Facts holds facts about the system. Call Load (or Refresh) before reading it.
 var Facts facts
 
-func init() {
+var (
+	mu     sync.Mutex
+	loaded bool
+)
+
+// Load gathers facts the first time it is called; later calls are no-ops.
+func Load() {
+	mu.Lock()
+	defer mu.Unlock()
+	if !loaded {
+		gather()
+		loaded = true
+	}
+}
+
+// Refresh re-gathers all facts, e.g. before a long-running process uses them.
+func Refresh() {
+	mu.Lock()
+	defer mu.Unlock()
+	gather()
+	loaded = true
+}
+
+func gather() {
+	Facts = facts{}
 	Facts.Hostname, _ = os.Hostname()
 	Facts.UID = os.Getuid()
 	Facts.EUID = os.Geteuid()
@@ -79,9 +106,15 @@ func init() {
 
 	// TODO this struct has other possibly useful stuff (uptime, swap, etc)
 	sysinfo := &unix.Sysinfo_t{}
-	err := unix.Sysinfo(sysinfo)
-	if err != nil {
-		log.Fatal().Err(err).Msg("failed to run syscall.Sysinfo()")
+	if err := unix.Sysinfo(sysinfo); err != nil {
+		log.Warn().Err(err).Msg("failed to run syscall.Sysinfo()")
+	} else {
+		Facts.MemoryTotal = sysinfo.Totalram
 	}
-	Facts.MemoryTotal = sysinfo.Totalram
+
+	gatherHardware()
+	gatherDistro()
+	gatherNetwork()
+	gatherStorage()
+	gatherCeph()
 }

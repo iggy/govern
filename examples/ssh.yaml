@@ -1,0 +1,15 @@
+---
+# SSH authorized_keys entries. Each entry installs `key` into the given
+# `user`'s ~/.ssh/authorized_keys.
+
+ssh:
+  authorized_keys:
+    - name: admin@workstation
+      key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyDoNotUseExampleKeyDoNotUse admin@workstation
+      user: root
+    - name: admin@workstation
+      key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyDoNotUseExampleKeyDoNotUse admin@workstation
+      user: user1
+      # install the key only after the user it belongs to exists
+      after:
+        - users::present::user1

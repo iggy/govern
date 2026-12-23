@@ -34,5 +34,3 @@ type ServiceFacts struct {
 	InstalledServices []string
 	RunningServices   []string
 }
-
-func init() {}

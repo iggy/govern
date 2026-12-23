@@ -1,0 +1,18 @@
+---
+# Filesystem mounts. mounts.exists describes mounts that should be present;
+# the fields map to /etc/fstab columns. options/freq/pass have sane defaults
+# (defaults/0/0) if omitted.
+
+mounts:
+  exists:
+    - name: data
+      spec: /dev/disk/by-label/data
+      mount_point: /mnt/data
+      type: ext4
+      options: defaults,noatime
+
+    # a templated network mount, the pattern the real configs use for ceph
+    - name: share
+      spec: '{{ .facts.Hostname }}@example:/'
+      mount_point: /z
+      type: nfs4

@@ -33,7 +33,9 @@ package laws
 
 import (
 	"bytes"
+	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/iggy/govern/pkg/facts"
 	"github.com/rs/zerolog/log"
@@ -92,94 +94,92 @@ func (s *Service) UnmarshalYAML(unmarshal func(interface{}) error) error {
 // 	return nil
 // }
 
-// CurrentState - get current state of service
-func (s *Service) CurrentState() string {
+// CurrentState - get current state of service ("started" or "stopped")
+func (s *Service) CurrentState() (string, error) {
 	log.Debug().Str("distro family", facts.Facts.Distro.Family).Str("service", s.Name).Msg("checking service state")
 	switch facts.Facts.Distro.Family {
 	case "alpine":
 		cmd := exec.Command("rc-service", s.Name, "status")
 		var out bytes.Buffer
 		cmd.Stdout = &out
-		// FIXME return 3 just means it's stopped not that anything is wrong, but we should check other failure modes
+		// a non-zero exit is expected for stopped services; the exit code is
+		// what we care about
 		_ = cmd.Run()
-		// err := cmd.Run()
-		// if err != nil {
-		// 	log.Fatal().Err(err).Msg("Failed to cmd.Run rc-service status")
-		// }
-		log.Debug().Str("stdout", out.String())
-		switch cmd.ProcessState.ExitCode() {
-		case 3:
-			return "stopped"
-		case 0:
-			return "started"
+		if cmd.ProcessState == nil {
+			return "", fmt.Errorf("rc-service could not be run")
 		}
-	case "debian":
-
+		switch cmd.ProcessState.ExitCode() {
+		case 0:
+			return "started", nil
+		case 3:
+			return "stopped", nil
+		default:
+			return "", fmt.Errorf("rc-service %s status exited %d: %s", s.Name, cmd.ProcessState.ExitCode(), strings.TrimSpace(out.String()))
+		}
 	default:
-		log.Info().Msgf("Don't know how to handle services on distro: %s", facts.Facts.Distro.Family)
+		return "", fmt.Errorf("don't know how to handle services on distro family %q", facts.Facts.Distro.Family)
 	}
-	return ""
+}
+
+// enabledInRunlevel reports whether an OpenRC service is in the configured runlevel.
+func (s *Service) enabledInRunlevel() (bool, error) {
+	out, err := exec.Command("rc-update", "show", s.RunLevel).Output()
+	if err != nil {
+		return false, fmt.Errorf("rc-update show %s: %w", s.RunLevel, err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if name, _, ok := strings.Cut(line, "|"); ok && strings.TrimSpace(name) == s.Name {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // FIXME changing the runlevel doesn't update the service
 // Ensure - ensure service is in desired state
-func (s *Service) Ensure(pretend bool) error {
+func (s *Service) Ensure(pretend bool) (Result, error) {
 	log.Debug().Str("service name", s.Name).Msg("Service ensure")
-	cstate := s.CurrentState()
+	if s.State != "started" {
+		return Result{}, fmt.Errorf("service %s: state %q is not implemented yet (only \"started\")", s.Name, s.State)
+	}
+	cstate, err := s.CurrentState()
+	if err != nil {
+		return Result{}, fmt.Errorf("service %s: %w", s.Name, err)
+	}
+	needStart := cstate != s.State
+	needEnable := false
+	if s.Persistent {
+		enabled, err := s.enabledInRunlevel()
+		if err != nil {
+			return Result{}, fmt.Errorf("service %s: %w", s.Name, err)
+		}
+		needEnable = !enabled
+	}
+
+	var actions []string
+	if needStart {
+		actions = append(actions, "start")
+	}
+	if needEnable {
+		actions = append(actions, "add to runlevel "+s.RunLevel)
+	}
+	if len(actions) == 0 {
+		return unchanged("service %s in desired state", s.Name), nil
+	}
 	if pretend {
-		if cstate != s.State {
-			log.Info().Str("service name", s.Name).Str("current state", cstate).Str("desired state", s.State).Msg("service not in desired state")
-		} else {
-			log.Info().Str("service name", s.Name).Str("current state", cstate).Str("desired state", s.State).Msg("service in desired state")
-		}
-	} else {
-		if cstate != s.State {
-			if s.State == "started" {
-				log.Info().Str("name", s.Name).Str("current state", cstate).Str("desired state", s.State).Msg("starting service")
-				switch facts.Facts.Distro.Family {
-				case "alpine":
-					log.Debug().Msg("Starting service on Alpine")
-					cmd := exec.Command("rc-service", s.Name, "start")
-					var out bytes.Buffer
-					cmd.Stdout = &out
-					err := cmd.Run()
-					if err != nil {
-						log.Error().Err(err).Msg("Failed to cmd.Run rc-service start")
-					}
-					log.Debug().Str("stdout", out.String())
+		return changed("service %s would: %s", s.Name, strings.Join(actions, ", ")), nil
+	}
 
-					if s.Persistent {
-						cmd := exec.Command("rc-update", "add", s.Name, s.RunLevel)
-						var out bytes.Buffer
-						cmd.Stdout = &out
-						err := cmd.Run()
-						if err != nil {
-							log.Error().Err(err).Str("service", s.Name).Msg("Failed to cmd.Run rc-update add")
-						}
-					}
-				case "debian":
-
-				}
-			}
-		} else {
-			log.Debug().Msg("service in desired state")
-		}
-		if s.Persistent {
-			switch facts.Facts.Distro.Family {
-			case "alpine":
-				// this command is
-				cmd := exec.Command("rc-update", "add", s.Name, s.RunLevel)
-				var out bytes.Buffer
-				cmd.Stdout = &out
-				err := cmd.Run()
-				if err != nil {
-					log.Error().Err(err).Msg("Failed to cmd.Run rc-update add")
-				}
-				log.Debug().Str("stdout", out.String())
-			case "debian":
-			}
-
+	// only alpine/OpenRC gets this far (CurrentState rejects other distros)
+	if needStart {
+		if out, err := exec.Command("rc-service", s.Name, "start").CombinedOutput(); err != nil {
+			return Result{}, fmt.Errorf("service %s: rc-service start: %w: %s", s.Name, err, strings.TrimSpace(string(out)))
 		}
 	}
-	return nil
+	if needEnable {
+		if out, err := exec.Command("rc-update", "add", s.Name, s.RunLevel).CombinedOutput(); err != nil {
+			return Result{}, fmt.Errorf("service %s: rc-update add: %w: %s", s.Name, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return changed("service %s: %s", s.Name, strings.Join(actions, ", ")), nil
 }

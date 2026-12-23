@@ -60,7 +60,8 @@ func GetStorageFactsInfo() {
 	// Facts.Storage
 	block, err := ghw.Block()
 	if err != nil {
-		log.Error().Err(err).Msg("failed to get block info from ghw")
+		log.Warn().Err(err).Msg("failed to get block info from ghw")
+		return
 	}
 	for _, disk := range block.Disks {
 		for _, part := range disk.Partitions {
@@ -70,6 +71,6 @@ func GetStorageFactsInfo() {
 	}
 }
 
-func init() {
+func gatherStorage() {
 	GetStorageFactsInfo()
 }

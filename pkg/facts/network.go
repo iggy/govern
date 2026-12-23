@@ -45,7 +45,7 @@ type NetworkFacts struct {
 	Interfaces []net.Interface
 }
 
-func init() {
+func gatherNetwork() {
 	var err error
 	Facts.Network.Interfaces, err = net.Interfaces()
 	if err != nil {

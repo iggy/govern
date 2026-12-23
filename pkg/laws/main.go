@@ -30,6 +30,8 @@
 // Package laws - Laws describe the state of the system
 package laws
 
+import "fmt"
+
 // RetryOpts - retry options
 type RetryOpts struct {
 	Attempts uint // how many times to try to apply the law
@@ -129,8 +131,53 @@ type Laws struct {
 	} `yaml:"ssh"`
 }
 
+// Law is a single piece of desired system state.
 type Law interface {
 	// User | Group | Package | Container | Script | FileTemplate | FileInsert | FileChange | Mount | Service
 
-	Ensure(bool) error
+	// Ensure brings the system in line with the law. When pretend is true it
+	// must not change anything, and the Result describes what it would do.
+	// A non-nil error means the law could not be ensured.
+	Ensure(pretend bool) (Result, error)
+}
+
+// Compile-time checks that every law type implements Law. ParseFiles converts
+// laws with a runtime type assertion, so without these a signature mismatch
+// would only surface as a panic during apply.
+var (
+	_ Law = (*User)(nil)
+	_ Law = (*Group)(nil)
+	_ Law = (*Package)(nil)
+	_ Law = (*PackageRepo)(nil)
+	_ Law = (*Container)(nil)
+	_ Law = (*Script)(nil)
+	_ Law = (*FileTemplate)(nil)
+	_ Law = (*FileInsert)(nil)
+	_ Law = (*FileChange)(nil)
+	_ Law = (*FileLink)(nil)
+	_ Law = (*Mount)(nil)
+	_ Law = (*AbsentMount)(nil)
+	_ Law = (*Service)(nil)
+	_ Law = (*SSHKey)(nil)
+	_ Law = (*Root)(nil)
+)
+
+// Result describes the outcome of ensuring a single law.
+type Result struct {
+	// Changed is true when the system was changed (or, when pretending, would
+	// be changed).
+	Changed bool
+	// Message is a short human-readable summary of what happened or would
+	// happen.
+	Message string
+}
+
+// unchanged returns a Result for a law that was already satisfied.
+func unchanged(format string, args ...any) Result {
+	return Result{Message: fmt.Sprintf(format, args...)}
+}
+
+// changed returns a Result for a law that changed (or would change) the system.
+func changed(format string, args ...any) Result {
+	return Result{Changed: true, Message: fmt.Sprintf(format, args...)}
 }

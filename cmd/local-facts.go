@@ -85,6 +85,7 @@ Use this to see the facts you can reference in the laws yaml templates.
 
 		// fmt.Println(facts.Facts)
 
+		facts.Load()
 		yOut, err := yaml.Marshal(facts.Facts)
 		if err != nil {
 			log.Error().Err(err).Msg("failed to marshal facts to yaml")
