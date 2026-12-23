@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -135,7 +134,7 @@ func newDispatchStore(dir string, retention time.Duration, svc *Service) (*dispa
 	return d, nil
 }
 
-func (d *dispatchStore) path(id string) string { return filepath.Join(d.dir, id+".json") }
+func (d *dispatchStore) path(id string) string { return jobFile(d.dir, id, ".json") }
 
 // create adds a new record; it fails if the ID is taken.
 func (d *dispatchStore) create(r *jobRecord) error {

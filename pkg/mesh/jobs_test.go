@@ -311,6 +311,17 @@ func TestJobRunnerPrunesOldJobs(t *testing.T) {
 	}
 }
 
+func TestJobFileStaysInDir(t *testing.T) {
+	for id, want := range map[string]string{
+		"job.1_x-y":     "/data/jobs/job.1_x-y.json",
+		"../../etc/foo": "/data/jobs/etc/foo.json",
+	} {
+		if got := jobFile("/data/jobs", id, ".json"); got != want {
+			t.Errorf("%q: got %s, want %s", id, got, want)
+		}
+	}
+}
+
 func TestJobIDsMustBeFileSafe(t *testing.T) {
 	for _, id := range []string{"", "../x", ".hidden", "a/b", strings.Repeat("a", 129)} {
 		if validJobID(id) {

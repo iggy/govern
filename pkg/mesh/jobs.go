@@ -102,8 +102,8 @@ func newJobRunner(dir string, retention time.Duration, logger zerolog.Logger) (*
 	return r, nil
 }
 
-func (r *jobRunner) recordPath(id string) string { return filepath.Join(r.dir, id+".json") }
-func (r *jobRunner) logPath(id string) string    { return filepath.Join(r.dir, id+".log") }
+func (r *jobRunner) recordPath(id string) string { return jobFile(r.dir, id, ".json") }
+func (r *jobRunner) logPath(id string) string    { return jobFile(r.dir, id, ".log") }
 
 // recover marks jobs that were running when the node last stopped as
 // interrupted.
@@ -511,6 +511,13 @@ func utf8Boundary(data []byte) int {
 		}
 	}
 	return len(data)
+}
+
+// jobFile is the path of a job's file in dir. IDs are checked by validJobID
+// before they get here; cleaning them as a rooted path means one that wasn't
+// still can't escape dir.
+func jobFile(dir, id, ext string) string {
+	return filepath.Join(dir, filepath.Clean("/"+id+ext))
 }
 
 // writeJSONFile writes v atomically (temp file + rename).
