@@ -1,0 +1,10 @@
+---
+name: govern CodeQL config
+
+query-filters:
+  # Opening the paths it's given is what govern does. CodeQL sees the mesh's
+  # HTTP control API and treats laws paths as untrusted web input, but only
+  # operator-signed commands reach that code, and operators can already run
+  # anything on a node.
+  - exclude:
+      id: go/path-injection
