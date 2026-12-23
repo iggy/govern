@@ -30,6 +30,9 @@
 package cmd
 
 import (
+	"fmt"
+	"os"
+
 	"github.com/iggy/govern/pkg/laws"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
@@ -43,27 +46,40 @@ var applyCmd = &cobra.Command{
 local directory.
 `,
 	Run: func(cmd *cobra.Command, args []string) {
-		file, _ := cmd.Flags().GetString("file")
-		directory, _ := cmd.Flags().GetString("directory")
-		log.Info().Str("file", file).Str("dir", directory).Msg("applying config")
-
-		var toParse string
-
-		if file != "" {
-			toParse = file
-		}
-		if directory != "" {
-			toParse = directory
-		}
-		sorted, err := laws.ParseFiles(toParse)
-		if err != nil {
-			log.Fatal().Msgf("lint: failed to process (%s): %v\n", toParse, err)
-		}
-		for _, v := range sorted {
-			l := v.Label().Law
-			l.Ensure(false)
-		}
+		runLaws(cmd, false)
 	},
+}
+
+// runLaws parses the laws named by --file/--directory and applies them (or,
+// with pretend, reports what would change). It exits non-zero if any law
+// failed or was skipped.
+func runLaws(cmd *cobra.Command, pretend bool) {
+	file, _ := cmd.Flags().GetString("file")
+	directory, _ := cmd.Flags().GetString("directory")
+	toParse := file
+	if directory != "" {
+		toParse = directory
+	}
+	if toParse == "" {
+		log.Fatal().Msgf("%s: must specify either --file or --directory", cmd.Name())
+	}
+	log.Info().Str("path", toParse).Bool("pretend", pretend).Msg("applying laws")
+
+	sorted, err := laws.ParseFiles(toParse, localLawsOptions())
+	if err != nil {
+		log.Fatal().Err(err).Str("path", toParse).Msgf("%s: failed to parse laws", cmd.Name())
+	}
+	report := laws.Apply(sorted, pretend)
+
+	fmt.Fprintln(os.Stderr, report.Summary())
+	for _, r := range report.Results {
+		if r.Status == laws.StatusFailed {
+			fmt.Fprintf(os.Stderr, "  FAILED  %s: %s\n", r.ID, r.Error)
+		}
+	}
+	if report.Failed() {
+		os.Exit(1)
+	}
 }
 
 func init() {

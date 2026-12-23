@@ -1,0 +1,20 @@
+---
+# Containers to run. Containers live under containers.running. `labels` is a
+# map (not a list); `running` defaults to true.
+
+containers:
+  running:
+    - name: web
+      image: nginx:latest
+      running: true
+      labels:
+        role: frontend
+        managed_by: govern
+
+    - name: cache
+      image: redis:7
+      # gate an entry on a fact without breaking the surrounding list
+{{ if eq .facts.Distro.Family "debian" }}
+      labels:
+        note: started on a debian-family host
+{{ end }}

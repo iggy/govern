@@ -40,6 +40,7 @@ i.e. what can I control on my system
 * CPUInfo
 * Distro
 * Network
+* Ceph
 
 ## TODO
 

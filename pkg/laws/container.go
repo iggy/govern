@@ -30,6 +30,7 @@
 package laws
 
 import (
+	"fmt"
 	"strings"
 
 	docker "github.com/fsouza/go-dockerclient"
@@ -94,98 +95,85 @@ func (c *Container) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 // IsRunning -  This checks if the container is running
 func (c *Container) IsRunning() (bool, error) {
-	log.Trace().Interface("c", c).Msg("Container.Running()")
-
-	// ctx := context.Background()
-
 	client, err := docker.NewClientFromEnv()
 	if err != nil {
-		log.Fatal().Err(err).Msg("failed to create docker client")
+		return false, fmt.Errorf("creating docker client: %w", err)
 	}
+	return c.isRunning(client)
+}
 
-	lOpts := docker.ListContainersOptions{
-		// Limit:   1,
-		// Context: ctx,
+func (c *Container) isRunning(client *docker.Client) (bool, error) {
+	log.Trace().Interface("c", c).Msg("Container.Running()")
+	l, err := client.ListContainers(docker.ListContainersOptions{
 		Filters: map[string][]string{
 			"name":   {c.Name},
 			"status": {"running"},
 		},
-	}
-	l, err := client.ListContainers(lOpts)
+	})
 	if err != nil {
-		log.Warn().Err(err).Msg("failed to get container list")
+		return false, fmt.Errorf("listing containers: %w", err)
 	}
 	for _, cList := range l {
-		log.Trace().
-			Interface("container", cList).
-			Str("name", strings.TrimLeft(cList.Names[0], "/")).
-			Str("yaml name", c.Name).
-			Msg("container")
-		if c.Name == strings.TrimLeft(cList.Names[0], "/") {
+		if len(cList.Names) > 0 && c.Name == strings.TrimLeft(cList.Names[0], "/") {
 			log.Debug().Msgf("Container running: %s", c.Name)
 			return true, nil
 		}
 	}
-
 	return false, nil
 }
 
 // Ensure - run the container if it isn't running
-func (c *Container) Ensure(pretend bool) error {
+func (c *Container) Ensure(pretend bool) (Result, error) {
+	if !c.Running {
+		// TODO stop/remove containers that shouldn't be running
+		return Result{}, fmt.Errorf("container %s: running: false is not implemented yet", c.Name)
+	}
 	client, err := docker.NewClientFromEnv()
 	if err != nil {
-		log.Error().Err(err).Msg("failed to create client connection")
+		return Result{}, fmt.Errorf("container %s: creating docker client: %w", c.Name, err)
 	}
-	running, rErr := c.IsRunning()
-	if !running && c.Running {
-		log.Debug().Err(rErr).Msgf("container not running: %s", c.Name)
-		if pretend {
-			log.Info().Msgf("Container not running, would start: %s", c.Name)
-		} else {
-			if !isImagePulled(*client, c.Image) {
-				log.Info().Str("image", c.Image).Msg("image doesn't exist, pulling")
-				imageData := strings.Split(c.Image, ":")
-				pullImageOpts := docker.PullImageOptions{
-					Repository: imageData[0],
-					Tag:        imageData[1],
-				}
-				err := client.PullImage(pullImageOpts, docker.AuthConfiguration{})
-				if err != nil {
-					log.Error().Err(err).Str("image", c.Image).Msg("failed to pull image")
-				}
-			}
+	running, err := c.isRunning(client)
+	if err != nil {
+		return Result{}, fmt.Errorf("container %s: %w", c.Name, err)
+	}
+	if running {
+		return unchanged("container %s running", c.Name), nil
+	}
+	if pretend {
+		return changed("container %s would be started", c.Name), nil
+	}
 
-			if !isContainerCreated(*client, c.Name) {
-				log.Trace().Msg("container doesn't exist, creating")
-				createContainerOpts := docker.CreateContainerOptions{
-					Name: c.Name,
-					Config: &docker.Config{
-						Labels: c.Labels,
-						Image:  c.Image,
-						// Volumes: c.Volumes,
-						// Healthcheck: c.HealthCheck,
-					},
-				}
-
-				cnt, err := client.CreateContainer(createContainerOpts)
-				if err != nil {
-					log.Error().Err(err).Interface("container", cnt).Msg("failed to create container")
-				}
-			}
-			running, err := c.IsRunning()
-			if err != nil {
-				log.Error().Err(err).Msg("failed to see if container running")
-			}
-			if !running {
-				err := client.StartContainer("ffd57aa8a6ea1bf28e9ab00114e7c9dd36f2edeee763a67f18d9f76062cec33d", &docker.HostConfig{})
-				if err != nil {
-					log.Error().Err(err).Msg("failed to start container")
-				}
-			}
-
+	if !isImagePulled(*client, c.Image) {
+		log.Info().Str("image", c.Image).Msg("image doesn't exist, pulling")
+		repo, tag, _ := strings.Cut(c.Image, ":")
+		if tag == "" {
+			tag = "latest"
+		}
+		if err := client.PullImage(docker.PullImageOptions{Repository: repo, Tag: tag}, docker.AuthConfiguration{}); err != nil {
+			return Result{}, fmt.Errorf("container %s: pulling image %s: %w", c.Name, c.Image, err)
 		}
 	}
-	return nil
+
+	if !isContainerCreated(*client, c.Name) {
+		log.Trace().Msg("container doesn't exist, creating")
+		_, err := client.CreateContainer(docker.CreateContainerOptions{
+			Name: c.Name,
+			Config: &docker.Config{
+				Labels: c.Labels,
+				Image:  c.Image,
+				// Volumes: c.Volumes,
+				// Healthcheck: c.HealthCheck,
+			},
+		})
+		if err != nil {
+			return Result{}, fmt.Errorf("container %s: creating: %w", c.Name, err)
+		}
+	}
+	// docker accepts a container name anywhere it accepts an ID
+	if err := client.StartContainer(c.Name, &docker.HostConfig{}); err != nil {
+		return Result{}, fmt.Errorf("container %s: starting: %w", c.Name, err)
+	}
+	return changed("container %s started", c.Name), nil
 }
 
 func isImagePulled(dc docker.Client, name string) bool {

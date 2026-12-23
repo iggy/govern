@@ -1,0 +1,12 @@
+---
+# Services to enable. Services live under services.enabled. Each service
+# defaults to state "started", persistent (enabled on boot), runlevel "default".
+
+services:
+  enabled:
+    - name: sshd
+    - name: crond
+    # enable this service only after its package is present
+    - name: chronyd
+      after:
+        - packages::installed::chrony

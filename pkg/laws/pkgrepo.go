@@ -31,7 +31,6 @@ package laws
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -65,85 +64,75 @@ func (r *PackageRepo) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-func (r *PackageRepo) Ensure(pretend bool) error {
+// Ensure - make sure the package repo is present or absent as requested
+func (r *PackageRepo) Ensure(pretend bool) (Result, error) {
 	switch facts.Facts.Distro.Family {
 	case "alpine":
-		isitin, err := lineInFile(r.Contents, "/etc/apk/repositories")
-		if err != nil {
-			log.Error().Err(err).Msg("alpine package repo: couldn't check existing repo config")
-		}
-
-		// Handle based on desired state
-		if r.State == "absent" {
-			// Repo should be absent
-			if isitin {
-				if pretend {
-					log.Info().Str("name", r.Name).Str("contents", r.Contents).Msg("removing package repo")
-				} else {
-					// Remove the repo line from /etc/apk/repositories
-					err := removeLineFromFile(r.Contents, "/etc/apk/repositories")
-					if err != nil {
-						log.Error().Err(err).Str("contents", r.Contents).Msg("failed to remove repo from /e/a/r")
-						return err
-					}
-					log.Info().Str("name", r.Name).Str("contents", r.Contents).Msg("removed package repo")
-					// TODO run update after removing repo
-				}
-			} else {
-				log.Debug().Str("name", r.Name).Str("contents", r.Contents).Msg("package repo already absent")
-			}
-		} else {
-			// Repo should be present (default behavior)
-			if !isitin {
-				if pretend {
-					log.Info().Str("name", r.Name).Str("contents", r.Contents).Msg("adding package repo")
-				} else {
-					// first lets handle the key
-					// TODO should we check if it exists already?
-					if r.Key == "" {
-						log.Error().Interface("pkgrepo", r).Msg("key isn't set")
-						return fmt.Errorf("pkgrepo key isn't set: %s", r.Name)
-					}
-					c := &http.Client{}
-					resp, err := c.Get(r.Key)
-					if err != nil {
-						log.Error().Err(err).Str("key", r.Key).Msg("get: failed to get gpg key")
-					}
-					body, err := io.ReadAll(resp.Body)
-					if err != nil {
-						log.Error().Err(err).Str("key", r.Key).Msg("read: failed to get gpg key")
-					}
-					gpgSplit := strings.Split(r.Key, "/")
-					outfileName := gpgSplit[len(gpgSplit)-1]
-					outfilePath := path.Join("/etc/apk/keys", outfileName)
-					err = os.WriteFile(outfilePath, body, 0755)
-					if err != nil {
-						log.Error().Err(err).Str("key", r.Key).Msg("failed to write gpg key")
-					}
-
-					// now add the repo url to /etc/apk/repositories
-					ear, err := os.OpenFile("/etc/apk/repositories", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-					if err != nil {
-						log.Error().Err(err).Str("contents", r.Contents).Msg("failed to open /e/a/r")
-						return err
-					}
-					defer ear.Close()
-					_, err = ear.Write(bytes.NewBufferString(r.Contents + "\n").Bytes())
-					if err != nil {
-						log.Error().Err(err).Str("contents", r.Contents).Msg("failed to write to /e/a/r")
-						return err
-					}
-					log.Info().Str("name", r.Name).Str("contents", r.Contents).Msg("added package repo")
-					// TODO run update after adding repo
-				}
-			} else {
-				log.Debug().Str("name", r.Name).Str("contents", r.Contents).Msg("package repo already present")
-			}
-		}
-	case "debian":
-		// should we try add-apt-repo first and then fallback to the manual way?
+		return r.ensureAlpine(pretend)
+	default:
+		// TODO debian: add-apt-repository or a sources.list.d file + key
+		return Result{}, fmt.Errorf("package repo %s: not supported on distro family %q", r.Name, facts.Facts.Distro.Family)
 	}
-	return nil
+}
+
+func (r *PackageRepo) ensureAlpine(pretend bool) (Result, error) {
+	const reposFile = "/etc/apk/repositories"
+	present, err := lineInFile(r.Contents, reposFile)
+	if err != nil {
+		return Result{}, fmt.Errorf("package repo %s: checking %s: %w", r.Name, reposFile, err)
+	}
+
+	if r.State == "absent" {
+		if !present {
+			return unchanged("package repo %s already absent", r.Name), nil
+		}
+		if pretend {
+			return changed("package repo %s would be removed", r.Name), nil
+		}
+		if err := removeLineFromFile(r.Contents, reposFile); err != nil {
+			return Result{}, fmt.Errorf("package repo %s: %w", r.Name, err)
+		}
+		// TODO run update after removing repo
+		return changed("package repo %s removed", r.Name), nil
+	}
+
+	if present {
+		return unchanged("package repo %s already present", r.Name), nil
+	}
+	if pretend {
+		return changed("package repo %s would be added", r.Name), nil
+	}
+	if r.Key == "" {
+		return Result{}, fmt.Errorf("package repo %s: key isn't set", r.Name)
+	}
+	// TODO should we check if the key exists already?
+	resp, err := http.Get(r.Key)
+	if err != nil {
+		return Result{}, fmt.Errorf("package repo %s: fetching key: %w", r.Name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode > 299 {
+		return Result{}, fmt.Errorf("package repo %s: fetching key: HTTP %d", r.Name, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return Result{}, fmt.Errorf("package repo %s: reading key: %w", r.Name, err)
+	}
+	keyPath := path.Join("/etc/apk/keys", path.Base(r.Key))
+	if err := os.WriteFile(keyPath, body, 0o644); err != nil {
+		return Result{}, fmt.Errorf("package repo %s: writing key: %w", r.Name, err)
+	}
+
+	ear, err := os.OpenFile(reposFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return Result{}, fmt.Errorf("package repo %s: opening %s: %w", r.Name, reposFile, err)
+	}
+	defer ear.Close()
+	if _, err := ear.WriteString(r.Contents + "\n"); err != nil {
+		return Result{}, fmt.Errorf("package repo %s: writing %s: %w", r.Name, reposFile, err)
+	}
+	// TODO run update after adding repo
+	return changed("package repo %s added", r.Name), nil
 }
 
 func removeLineFromFile(line, file string) error {
@@ -184,9 +173,9 @@ func removeLineFromFile(line, file string) error {
 func lineInFile(line, file string) (bool, error) {
 	f, err := os.Open(file)
 	if err != nil {
-		log.Error().Err(err).Str("file", file).Str("line", line).Msg("failed to open file for scanning")
 		return false, err
 	}
+	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		if scanner.Text() == line {

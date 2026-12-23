@@ -72,61 +72,50 @@ func (m *AbsentMount) UnmarshalYAML(unmarshal func(interface{}) error) error {
 //
 //	should probably mark fstab as managed by govern
 //	create mountpoint if it doesn't exist
-func (m *Mount) Ensure(pretend bool) error {
+func (m *Mount) Ensure(pretend bool) (Result, error) {
 	exists, err := m.Exists()
 	if err != nil {
-		log.Debug().Err(err).Bool("mount", exists).Msg("")
+		return Result{}, fmt.Errorf("mount %s: %w", m.MountPoint, err)
+	}
+	if !m.Present {
+		if !exists {
+			return unchanged("mount %s absent", m.MountPoint), nil
+		}
+		return Result{}, fmt.Errorf("mount %s: present: false is not implemented yet (use mounts.absent)", m.MountPoint)
+	}
+	if exists {
+		return unchanged("mount %s already in fstab", m.MountPoint), nil
 	}
 	if pretend {
-		if m.Present {
-			if exists {
-				log.Info().Msgf("mount already setup: %s (%s)", m.Spec, m.MountPoint)
-			} else {
-				log.Info().Msgf("would add mount: %s (%s)", m.Spec, m.MountPoint)
-			}
-		} else {
-			if exists {
-				log.Info().Str("mountpoint", m.MountPoint).Str("spec", m.Spec).Msg("mount exists, but shouldn't, removing")
-			}
-		}
-	} else {
-		if exists {
-			log.Debug().Msgf("mount already setup: %s (%s)", m.Spec, m.MountPoint)
-		} else {
-			// TODO make the dir
-			// this is the only spot we actually have to do anything other than log
-			log.Debug().Msgf("mount being setup: %s (%s)", m.Spec, m.MountPoint)
-			fstabLine := fmt.Sprintf("%s\t%s\t%s\t%s\t%d %d\n", m.Spec, m.MountPoint, m.Type, m.Options, m.Freq, m.Pass)
-			f, err := os.OpenFile("/etc/fstab", os.O_APPEND|os.O_WRONLY, 0644)
-			if err != nil {
-				log.Error().Err(err).Msg("failed to open fstab")
-
-			}
-			defer f.Close()
-			if _, err := f.WriteString(fstabLine); err != nil {
-				log.Error().Err(err).Msg("failed to write mountpoint to fstab")
-			}
-		}
+		return changed("mount %s (%s) would be added to fstab", m.MountPoint, m.Spec), nil
 	}
-
-	return nil
+	// TODO make the dir
+	fstabLine := fmt.Sprintf("%s\t%s\t%s\t%s\t%d %d\n", m.Spec, m.MountPoint, m.Type, m.Options, m.Freq, m.Pass)
+	f, err := os.OpenFile("/etc/fstab", os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return Result{}, fmt.Errorf("mount %s: opening fstab: %w", m.MountPoint, err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(fstabLine); err != nil {
+		return Result{}, fmt.Errorf("mount %s: writing fstab: %w", m.MountPoint, err)
+	}
+	return changed("mount %s (%s) added to fstab", m.MountPoint, m.Spec), nil
 }
-func (m *AbsentMount) Ensure(pretend bool) error {
+
+// Ensure - ensure the mount is not configured
+func (m *AbsentMount) Ensure(pretend bool) (Result, error) {
 	exists, err := m.Exists()
 	if err != nil {
-		log.Debug().Err(err).Bool("mount", exists).Msg("")
+		return Result{}, fmt.Errorf("mount %s: %w", m.MountPoint, err)
+	}
+	if !exists {
+		return unchanged("mount %s absent", m.MountPoint), nil
 	}
 	if pretend {
-		if exists {
-			log.Info().Str("mountpoint", m.MountPoint).Str("spec", m.Spec).Msg("mount exists, but shouldn't, removing")
-		}
-	} else {
-		if exists {
-			log.Debug().Str("spec", m.Spec).Msg("mount absent unimpl")
-		}
+		return changed("mount %s (%s) would be removed from fstab", m.MountPoint, m.Spec), nil
 	}
-
-	return nil
+	// TODO remove the fstab entry (and unmount?)
+	return Result{}, fmt.Errorf("mount %s: removing mounts is not implemented yet", m.MountPoint)
 }
 
 // Exists - check if mountpoint exists

@@ -3,13 +3,12 @@ package laws
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path"
 	"strconv"
 	"strings"
-
-	"github.com/rs/zerolog/log"
 )
 
 type SSHKey struct {
@@ -20,94 +19,84 @@ type SSHKey struct {
 	After  []string
 }
 
-func (k *SSHKey) Ensure(pretend bool) error {
-	fl := log.With().Str("key name", k.Name).Logger() // function logger adds some extra info
-
-	if pretend {
-		fl.Info().Str("user", k.User).Msg("adding authorized_key")
-		return nil
+// Ensure - make sure the key is in the user's authorized_keys
+func (k *SSHKey) Ensure(pretend bool) (Result, error) {
+	if strings.TrimSpace(k.Key) == "" {
+		return Result{}, fmt.Errorf("ssh key %s: key is empty", k.Name)
 	}
-
 	u, err := user.Lookup(k.User)
 	if err != nil {
-		fl.Error().Err(err).Msg("failed to lookup user")
-		return err
+		var unknown user.UnknownUserError
+		if pretend && errors.As(err, &unknown) {
+			// the user may be created earlier in the same apply
+			return changed("ssh key %s would be added for %s (user doesn't exist yet)", k.Name, k.User), nil
+		}
+		return Result{}, fmt.Errorf("ssh key %s: looking up user %s: %w", k.Name, k.User, err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: parsing uid: %w", k.Name, err)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: parsing gid: %w", k.Name, err)
 	}
 	userSSHDir := path.Join(u.HomeDir, ".ssh")
 	authKeyPath := path.Join(userSSHDir, "authorized_keys")
-	_, err = os.Stat(userSSHDir)
-	if err != nil {
-		fl.Debug().Err(err).Msg("failed to stat ~/.ssh")
-		if errors.Is(err, os.ErrNotExist) {
-			// ~/.ssh doesn't exist, create it
-			err = os.MkdirAll(userSSHDir, 0700)
-			if err != nil {
-				fl.Error().Err(err).Msg("failed to make ~/.ssh")
-			}
-			uid, err := strconv.ParseInt(u.Uid, 10, 32)
-			if err != nil {
-				fl.Error().Err(err).Msg("failed to parse uid")
-			}
-			gid, err := strconv.ParseInt(u.Gid, 10, 32)
-			if err != nil {
-				fl.Error().Err(err).Msg("failed to parse gid")
-			}
-			err = os.Chown(userSSHDir, int(uid), int(gid))
-			if err != nil {
-				log.Error().Err(err).Msg("failed to chown ~/.ssh")
-			}
-		} else {
-			return err
-		}
-	}
-	fr, err := os.Open(authKeyPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			fl.Error().Err(err).Msg("failed to open authorized_keys file for reading")
-			return err
-		} else {
-			// TODO fix this logic to reduce duplication
-			fw, err := os.OpenFile(authKeyPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-			if err != nil {
-				fl.Error().Err(err).Msg("failed to open authorized_keys file for writing")
-				return err
-			}
-			_, err = fw.WriteString(k.Key + "\n")
-			if err != nil {
-				log.Error().Err(err).Msg("failed to write key to auth_keys")
-			}
-			defer fw.Close()
-			// TODO chown file if necessary
 
-			return nil
-		}
+	found, err := keyInFile(k.Key, authKeyPath)
+	if err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: %w", k.Name, err)
 	}
+	if found {
+		return unchanged("ssh key %s present for %s", k.Name, k.User), nil
+	}
+	if pretend {
+		return changed("ssh key %s would be added for %s", k.Name, k.User), nil
+	}
+
+	if _, err := os.Stat(userSSHDir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(userSSHDir, 0o700); err != nil {
+			return Result{}, fmt.Errorf("ssh key %s: creating %s: %w", k.Name, userSSHDir, err)
+		}
+		if err := os.Chown(userSSHDir, uid, gid); err != nil {
+			return Result{}, fmt.Errorf("ssh key %s: chowning %s: %w", k.Name, userSSHDir, err)
+		}
+	} else if err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: %w", k.Name, err)
+	}
+
+	fw, err := os.OpenFile(authKeyPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: opening %s: %w", k.Name, authKeyPath, err)
+	}
+	defer fw.Close()
+	if _, err := fw.WriteString(k.Key + "\n"); err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: writing %s: %w", k.Name, authKeyPath, err)
+	}
+	if err := os.Chown(authKeyPath, uid, gid); err != nil {
+		return Result{}, fmt.Errorf("ssh key %s: chowning %s: %w", k.Name, authKeyPath, err)
+	}
+	return changed("ssh key %s added for %s", k.Name, k.User), nil
+}
+
+// keyInFile reports whether an authorized_keys file contains key. A missing
+// file simply doesn't contain it.
+func keyInFile(key, file string) (bool, error) {
+	fr, err := os.Open(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer fr.Close()
 	scanner := bufio.NewScanner(fr)
-	// var newContent []string
-	keyFound := false
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
-		fl.Info().Str("line", line).Msg("")
-		if strings.Contains(line, k.Key) {
-			keyFound = true
-			continue
+		if strings.Contains(scanner.Text(), key) {
+			return true, nil
 		}
 	}
-	fr.Close()
-
-	if !keyFound {
-		fw, err := os.OpenFile(authKeyPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			fl.Error().Err(err).Msg("failed to open authorized_keys file for writing")
-			return err
-		}
-		_, err = fw.WriteString(k.Key + "\n")
-		if err != nil {
-			log.Error().Err(err).Msg("failed to write key to auth_keys")
-		}
-		defer fw.Close()
-		// TODO chown file if necessary
-	}
-
-	return nil
+	return false, scanner.Err()
 }

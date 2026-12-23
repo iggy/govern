@@ -4,81 +4,98 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	drouting "github.com/libp2p/go-libp2p/p2p/discovery/routing"
-	dutil "github.com/libp2p/go-libp2p/p2p/discovery/util"
 	"github.com/libp2p/go-libp2p/p2p/discovery/mdns"
+	relayv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/rs/zerolog"
 )
 
-// mdnsServiceTag is the LAN discovery rendezvous tag. Nodes advertising the
-// same tag on the local segment find each other without any configuration.
-const mdnsServiceTag = "govern-mesh"
+// memberProtectTag marks member connections in the connection manager so they
+// are never trimmed: the mesh is a deliberate full mesh.
+const memberProtectTag = "govern-member"
 
-// HostConfig configures the libp2p networking layer for a govern node. There is
-// deliberately no notion of replica IDs, initial members, or join semantics –
-// nodes are peers, discovered dynamically, with no coordinator holding cluster
-// state. The only "infrastructure" is the optional set of bootstrap/relay
-// peers, which hold no authority and exist purely to help NAT'd nodes find and
-// reach each other.
+// Connection maintenance defaults.
+const (
+	maintainInterval = time.Second
+	dialTimeout      = 15 * time.Second
+	minDialBackoff   = time.Second
+	maxDialBackoff   = time.Minute
+)
+
+// HostConfig configures the libp2p networking layer for a govern node.
 type HostConfig struct {
-	// ListenAddrs are the multiaddrs to listen on. If empty, sensible
-	// defaults covering TCP and QUIC on all interfaces are used.
+	// ListenAddrs are the multiaddrs to listen on. If empty, TCP and QUIC on
+	// all interfaces with random ports are used.
 	ListenAddrs []string
-	// BootstrapPeers are multiaddrs of well-known peers used to seed the DHT
-	// and the initial connection graph. Any node with a routable address can
-	// serve as one; they carry no special authority.
-	BootstrapPeers []string
-	// Rendezvous is the DHT advertisement string. All nodes sharing a
-	// rendezvous string form one logical mesh. Defaults to "govern-mesh".
-	Rendezvous string
-	// DataDir is where the node's persistent identity key is stored so the
-	// PeerID is stable across restarts.
+	// Seeds are multiaddrs (with /p2p/<peerid>) of existing members. A
+	// brand-new node needs at least one; afterwards every persisted member
+	// is a seed. Seeds hold no authority.
+	Seeds []string
+	// Cluster names the mesh. It scopes the mDNS tag so separate meshes on
+	// one LAN don't find each other.
+	Cluster string
+	// DataDir holds the persistent identity key. Empty means an ephemeral
+	// identity.
 	DataDir string
-	// ForceReachabilityPrivate hints that this node is behind a NAT and should
-	// proactively reserve relay slots (AutoRelay) and attempt hole punching.
-	// When false (the default) libp2p auto-detects reachability via AutoNAT.
+	// ForceReachabilityPrivate hints that this node is behind NAT and should
+	// reserve relay slots up front instead of waiting for AutoNAT.
 	ForceReachabilityPrivate bool
+	// DisableMDNS turns off LAN discovery (mDNS is only an accelerator).
+	DisableMDNS bool
+	// Auth decides which peers may connect. Required.
+	Auth *AuthStore
 }
 
-// Host wraps a libp2p host together with the discovery machinery that keeps the
-// mesh's peer set populated.
+// Host wraps a libp2p host and keeps it connected to every known member.
 type Host struct {
-	host       host.Host
-	dht        *dht.IpfsDHT
-	disc       *drouting.RoutingDiscovery
-	rendezvous string
-	logger     zerolog.Logger
+	host   host.Host
+	key    crypto.PrivKey
+	seeds  []peer.AddrInfo
+	gater  *admissionGater
+	logger zerolog.Logger
+	mdns   mdns.Service
 
-	mu    sync.RWMutex
-	peers map[peer.ID]peer.AddrInfo
+	relayMu         sync.RWMutex
+	relayCandidates func() []peer.AddrInfo
+
+	dialMu sync.Mutex
+	dials  map[peer.ID]*dialState
 }
 
-// NewHost builds and starts a libp2p host with encryption (Noise + TLS 1.3),
-// QUIC and TCP transports, NAT traversal (AutoNAT, hole punching, AutoRelay),
-// and both LAN (mDNS) and WAN (Kademlia DHT) peer discovery.
-func NewHost(ctx context.Context, cfg HostConfig, logger zerolog.Logger) (*Host, error) {
-	logger = logger.With().Str("component", "mesh-host").Logger()
+type dialState struct {
+	next     time.Time
+	backoff  time.Duration
+	inflight bool
+}
 
-	if cfg.Rendezvous == "" {
-		cfg.Rendezvous = mdnsServiceTag
+// NewHost builds and starts a libp2p host with mandatory encryption (TLS 1.3,
+// Noise fallback), QUIC and TCP transports, and NAT traversal (port mapping,
+// hole punching, AutoRelay through public members). There is no DHT: peers are
+// found through the membership table, seeds, and optionally mDNS. Only
+// admitted members (and configured seeds) may connect.
+func NewHost(cfg HostConfig, logger zerolog.Logger) (*Host, error) {
+	logger = logger.With().Str("component", "mesh-host").Logger()
+	if cfg.Auth == nil {
+		return nil, fmt.Errorf("host config: no auth store")
 	}
 
 	privKey, err := loadOrCreateIdentity(cfg.DataDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to set up identity: %w", err)
+		return nil, fmt.Errorf("set up identity: %w", err)
 	}
 
 	listenAddrs := cfg.ListenAddrs
@@ -91,92 +108,68 @@ func NewHost(ctx context.Context, cfg HostConfig, logger zerolog.Logger) (*Host,
 		}
 	}
 
-	bootstrapInfos, err := parsePeers(cfg.BootstrapPeers)
+	seeds, err := parsePeers(cfg.Seeds)
 	if err != nil {
-		return nil, fmt.Errorf("invalid bootstrap peer: %w", err)
+		return nil, fmt.Errorf("invalid seed: %w", err)
+	}
+
+	m := &Host{
+		key:    privKey,
+		seeds:  seeds,
+		gater:  newAdmissionGater(cfg.Auth, seeds),
+		logger: logger,
+		dials:  map[peer.ID]*dialState{},
 	}
 
 	opts := []libp2p.Option{
 		libp2p.Identity(privKey),
 		libp2p.ListenAddrStrings(listenAddrs...),
-		// Encryption in transit is mandatory: TLS 1.3 preferred, Noise as a
-		// fallback. There is no unencrypted path.
 		libp2p.Security(libp2ptls.ID, libp2ptls.New),
 		libp2p.Security(noise.ID, noise.New),
 		libp2p.DefaultTransports,
-		// NAT traversal: advertise observed addresses, attempt UPnP/NAT-PMP
-		// port mapping, and enable DCUtR hole punching for direct NAT-to-NAT
-		// connections brokered (without a central signaling server) by relays.
 		libp2p.EnableNATService(),
 		libp2p.NATPortMap(),
+		// Hole punching is an optimisation; relays through public members
+		// are what NAT'd nodes actually rely on.
 		libp2p.EnableHolePunching(),
-		// AutoRelay lets NAT'd nodes reserve slots on relay-capable peers so
-		// they remain reachable until a direct connection is hole-punched.
-		libp2p.EnableAutoRelayWithPeerSource(
-			func(ctx context.Context, num int) <-chan peer.AddrInfo {
-				return staticPeerSource(bootstrapInfos, num)
-			},
-		),
-		// Any node with a routable address can relay for NAT'd peers. This is
-		// what keeps the mesh masterless: relay duty is distributed, not vested
-		// in one coordinator.
-		libp2p.EnableRelayService(),
+		libp2p.EnableAutoRelayWithPeerSource(m.relayPeerSource),
+		// The default relay limits (2 min / 128 KiB per connection) would
+		// truncate facts and command output. Unlimited is safe only because
+		// the gater lets nobody but members connect, so this is never an
+		// open relay (ADR 0002 §2–3).
+		libp2p.EnableRelayService(relayv2.WithInfiniteLimits()),
+		libp2p.ConnectionGater(m.gater),
 	}
-
 	if cfg.ForceReachabilityPrivate {
 		opts = append(opts, libp2p.ForceReachabilityPrivate())
 	}
 
 	h, err := libp2p.New(opts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create libp2p host: %w", err)
+		return nil, fmt.Errorf("create libp2p host: %w", err)
 	}
+	m.host = h
 
-	m := &Host{
-		host:       h,
-		rendezvous: cfg.Rendezvous,
-		logger:     logger,
-		peers:      make(map[peer.ID]peer.AddrInfo),
-	}
-
-	// The DHT is what makes WAN discovery masterless: peers advertise and
-	// resolve the rendezvous key through the distributed hash table rather than
-	// registering with a central directory.
-	kdht, err := dht.New(ctx, h, dht.Mode(dht.ModeAuto), dht.BootstrapPeers(bootstrapInfos...))
-	if err != nil {
-		h.Close()
-		return nil, fmt.Errorf("failed to create DHT: %w", err)
-	}
-	if err := kdht.Bootstrap(ctx); err != nil {
-		h.Close()
-		return nil, fmt.Errorf("failed to bootstrap DHT: %w", err)
-	}
-	m.dht = kdht
-	m.disc = drouting.NewRoutingDiscovery(kdht)
-
-	m.connectBootstrap(ctx, bootstrapInfos)
-
-	if err := m.startMDNS(); err != nil {
-		logger.Warn().Err(err).Msg("mDNS discovery unavailable")
+	if !cfg.DisableMDNS {
+		m.mdns = mdns.NewMdnsService(h, "govern-"+cfg.Cluster, &mdnsNotifee{h: m})
+		if err := m.mdns.Start(); err != nil {
+			logger.Warn().Err(err).Msg("mDNS discovery unavailable")
+			m.mdns = nil
+		}
 	}
 
 	logger.Info().
 		Str("peer_id", h.ID().String()).
 		Strs("addrs", multiaddrsToStrings(h.Addrs())).
-		Str("rendezvous", cfg.Rendezvous).
 		Msg("libp2p host started")
-
 	return m, nil
 }
 
 // ID returns this node's stable peer identity.
 func (m *Host) ID() peer.ID { return m.host.ID() }
 
-// FindPeer resolves a peer's addresses via the DHT. Used to reach the origin of
-// a broadcast (to return results) when no direct connection exists yet.
-func (m *Host) FindPeer(ctx context.Context, id peer.ID) (peer.AddrInfo, error) {
-	return m.dht.FindPeer(ctx, id)
-}
+// Key returns this node's identity key (used to sign its member record).
+func (m *Host) Key() crypto.PrivKey { return m.key }
 
 // Host exposes the underlying libp2p host for protocol wiring.
 func (m *Host) Host() host.Host { return m.host }
@@ -184,96 +177,173 @@ func (m *Host) Host() host.Host { return m.host }
 // Addrs returns the multiaddrs this node is reachable on.
 func (m *Host) Addrs() []multiaddr.Multiaddr { return m.host.Addrs() }
 
-// Peers returns the currently known mesh peers (excluding self).
-func (m *Host) Peers() []peer.AddrInfo {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]peer.AddrInfo, 0, len(m.peers))
-	for _, ai := range m.peers {
-		out = append(out, ai)
-	}
-	return out
+// Connectedness reports how we are connected to p. Limited means only via a
+// relay.
+func (m *Host) Connectedness(p peer.ID) network.Connectedness {
+	return m.host.Network().Connectedness(p)
 }
 
-// Advertise announces this node under the rendezvous key and starts a
-// background loop that continually re-advertises and discovers peers. It
-// returns once the first discovery pass has been scheduled.
-func (m *Host) Advertise(ctx context.Context) {
-	dutil.Advertise(ctx, m.disc, m.rendezvous)
+// SetRelayCandidates sets the function AutoRelay asks for relay-capable peers
+// (public members). Call before Maintain.
+func (m *Host) SetRelayCandidates(f func() []peer.AddrInfo) {
+	m.relayMu.Lock()
+	m.relayCandidates = f
+	m.relayMu.Unlock()
+}
 
-	go func() {
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-		for {
-			m.discoverOnce(ctx)
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
+func (m *Host) relayPeerSource(ctx context.Context, num int) <-chan peer.AddrInfo {
+	m.relayMu.RLock()
+	f := m.relayCandidates
+	m.relayMu.RUnlock()
+
+	candidates := append([]peer.AddrInfo(nil), m.seeds...)
+	if f != nil {
+		candidates = append(candidates, f()...)
+	}
+	ch := make(chan peer.AddrInfo, len(candidates))
+	seen := map[peer.ID]bool{m.host.ID(): true}
+	for _, c := range candidates {
+		if len(ch) >= num {
+			break
+		}
+		if !seen[c.ID] {
+			seen[c.ID] = true
+			ch <- c
+		}
+	}
+	close(ch)
+	return ch
+}
+
+// Maintain keeps this node connected to every member returned by members, and
+// to every seed, until ctx is cancelled. Unreachable peers are retried forever
+// with exponential backoff, so start order doesn't matter and a restarted node
+// is found again as soon as it is back.
+func (m *Host) Maintain(ctx context.Context, members func() []peer.AddrInfo) {
+	// Reset backoff as soon as a peer drops so we reconnect promptly.
+	sub, err := m.host.EventBus().Subscribe(new(event.EvtPeerConnectednessChanged))
+	if err == nil {
+		go func() {
+			defer sub.Close()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case ev, ok := <-sub.Out():
+					if !ok {
+						return
+					}
+					e := ev.(event.EvtPeerConnectednessChanged)
+					if e.Connectedness == network.NotConnected {
+						m.resetBackoff(e.Peer)
+					}
+				}
+			}
+		}()
+	}
+
+	ticker := time.NewTicker(maintainInterval)
+	defer ticker.Stop()
+	for {
+		targets := members()
+		known := map[peer.ID]bool{}
+		for _, t := range targets {
+			known[t.ID] = true
+			m.host.ConnManager().Protect(t.ID, memberProtectTag)
+		}
+		for _, s := range m.seeds {
+			if !known[s.ID] {
+				targets = append(targets, s)
 			}
 		}
+		for _, t := range targets {
+			if t.ID != m.host.ID() {
+				m.maybeDial(ctx, t)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Host) maybeDial(ctx context.Context, ai peer.AddrInfo) {
+	if c := m.Connectedness(ai.ID); c == network.Connected || c == network.Limited {
+		m.resetBackoff(ai.ID)
+		return
+	}
+
+	m.dialMu.Lock()
+	st, ok := m.dials[ai.ID]
+	if !ok {
+		st = &dialState{backoff: minDialBackoff}
+		m.dials[ai.ID] = st
+	}
+	if st.inflight || time.Now().Before(st.next) {
+		m.dialMu.Unlock()
+		return
+	}
+	st.inflight = true
+	m.dialMu.Unlock()
+
+	go func() {
+		dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		err := m.host.Connect(network.WithAllowLimitedConn(dctx, "govern-member"), ai)
+
+		m.dialMu.Lock()
+		defer m.dialMu.Unlock()
+		st.inflight = false
+		if err == nil {
+			st.backoff = minDialBackoff
+			st.next = time.Time{}
+			m.logger.Debug().Str("peer", ai.ID.String()).Msg("connected to member")
+			return
+		}
+		// jitter keeps a fleet that lost the same peer from redialing in
+		// lockstep
+		wait := st.backoff + time.Duration(mrand.Int64N(int64(st.backoff)/2+1))
+		st.next = time.Now().Add(wait)
+		st.backoff = min(st.backoff*2, maxDialBackoff)
+		m.logger.Debug().Err(err).Str("peer", ai.ID.String()).Dur("retry_in", wait).Msg("dial failed")
 	}()
 }
 
-// discoverOnce performs a single DHT lookup for peers sharing the rendezvous
-// key and dials any new ones, recording them in the peer set.
-func (m *Host) discoverOnce(ctx context.Context) {
-	peerChan, err := m.disc.FindPeers(ctx, m.rendezvous)
-	if err != nil {
-		m.logger.Debug().Err(err).Msg("peer discovery failed")
-		return
+func (m *Host) resetBackoff(p peer.ID) {
+	m.dialMu.Lock()
+	if st, ok := m.dials[p]; ok && !st.inflight {
+		st.backoff = minDialBackoff
+		st.next = time.Time{}
 	}
-	for p := range peerChan {
-		if p.ID == m.host.ID() || len(p.Addrs) == 0 {
-			continue
-		}
-		if m.host.Network().Connectedness(p.ID) != 1 { // 1 == network.Connected
-			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if err := m.host.Connect(dialCtx, p); err != nil {
-				m.logger.Debug().Err(err).Str("peer", p.ID.String()).Msg("failed to connect to discovered peer")
-				cancel()
-				continue
-			}
-			cancel()
-		}
-		m.recordPeer(p)
-	}
+	m.dialMu.Unlock()
 }
 
-func (m *Host) recordPeer(p peer.AddrInfo) {
-	m.mu.Lock()
-	m.peers[p.ID] = p
-	m.mu.Unlock()
-	m.logger.Debug().Str("peer", p.ID.String()).Msg("discovered mesh peer")
-}
-
-func (m *Host) connectBootstrap(ctx context.Context, infos []peer.AddrInfo) {
-	var wg sync.WaitGroup
-	for _, info := range infos {
-		wg.Add(1)
-		go func(info peer.AddrInfo) {
-			defer wg.Done()
-			dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			if err := m.host.Connect(dialCtx, info); err != nil {
-				m.logger.Warn().Err(err).Str("peer", info.ID.String()).Msg("failed to connect to bootstrap peer")
-				return
-			}
-			m.recordPeer(info)
-		}(info)
+// DropUnadmitted closes connections to every peer the gater would no longer
+// let in (e.g. after a revocation): the gater only runs when a connection is
+// set up.
+func (m *Host) DropUnadmitted() {
+	for _, p := range m.host.Network().Peers() {
+		if !m.gater.allowed(p) {
+			m.host.ConnManager().Unprotect(p, memberProtectTag)
+			m.host.Peerstore().ClearAddrs(p)
+			_ = m.host.Network().ClosePeer(p)
+			m.logger.Info().Str("peer", p.String()).Msg("disconnected peer that is no longer admitted")
+		}
 	}
-	wg.Wait()
 }
 
 // Close shuts down discovery and the libp2p host.
 func (m *Host) Close() error {
-	if m.dht != nil {
-		_ = m.dht.Close()
+	if m.mdns != nil {
+		_ = m.mdns.Close()
 	}
 	return m.host.Close()
 }
 
-// mdnsNotifee bridges libp2p's mDNS discovery callbacks into the peer set.
+// mdnsNotifee dials peers found on the LAN. The membership sync that runs on
+// every new connection does the rest.
 type mdnsNotifee struct {
 	h *Host
 }
@@ -286,55 +356,63 @@ func (n *mdnsNotifee) HandlePeerFound(p peer.AddrInfo) {
 	defer cancel()
 	if err := n.h.host.Connect(ctx, p); err != nil {
 		n.h.logger.Debug().Err(err).Str("peer", p.ID.String()).Msg("failed to connect to mDNS peer")
-		return
 	}
-	n.h.recordPeer(p)
 }
 
-func (m *Host) startMDNS() error {
-	svc := mdns.NewMdnsService(m.host, mdnsServiceTag, &mdnsNotifee{h: m})
-	return svc.Start()
+// identityFile holds the node's libp2p private key inside the data dir.
+const identityFile = "identity.key"
+
+// LoadOrCreateIdentity returns this node's PeerID, creating the identity key in
+// dataDir on first use.
+func LoadOrCreateIdentity(dataDir string) (peer.ID, error) {
+	key, err := loadOrCreateIdentity(dataDir)
+	if err != nil {
+		return "", err
+	}
+	return peerIDFromKey(key)
+}
+
+func peerIDFromKey(key crypto.PrivKey) (peer.ID, error) {
+	return peer.IDFromPrivateKey(key)
 }
 
 // loadOrCreateIdentity returns the node's persistent Ed25519 private key,
 // generating and saving one on first run so the PeerID is stable across
-// restarts. The PeerID derived from this key is the node's cryptographic
-// identity – the basis for masterless authentication.
+// restarts.
 func loadOrCreateIdentity(dataDir string) (crypto.PrivKey, error) {
 	if dataDir == "" {
-		// Ephemeral identity (new PeerID every start). Fine for one-off CLIs.
 		priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
 		return priv, err
 	}
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("failed to create data dir: %w", err)
+		return nil, fmt.Errorf("create data dir: %w", err)
 	}
-	keyPath := filepath.Join(dataDir, "identity.key")
+	keyPath := filepath.Join(dataDir, identityFile)
 
 	if data, err := os.ReadFile(keyPath); err == nil {
 		priv, err := crypto.UnmarshalPrivateKey(data)
 		if err != nil {
-			return nil, fmt.Errorf("failed to unmarshal identity key: %w", err)
+			return nil, fmt.Errorf("unmarshal identity key: %w", err)
 		}
 		return priv, nil
 	}
 
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate identity key: %w", err)
+		return nil, fmt.Errorf("generate identity key: %w", err)
 	}
 	data, err := crypto.MarshalPrivateKey(priv)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal identity key: %w", err)
+		return nil, fmt.Errorf("marshal identity key: %w", err)
 	}
 	if err := os.WriteFile(keyPath, data, 0o600); err != nil {
-		return nil, fmt.Errorf("failed to write identity key: %w", err)
+		return nil, fmt.Errorf("write identity key: %w", err)
 	}
 	return priv, nil
 }
 
-// parsePeers turns "/ip4/.../p2p/Qm..." multiaddr strings into AddrInfos.
+// parsePeers turns "/ip4/.../p2p/12D3Koo..." multiaddr strings into AddrInfos.
 func parsePeers(addrs []string) ([]peer.AddrInfo, error) {
 	infos := make([]peer.AddrInfo, 0, len(addrs))
 	for _, a := range addrs {
@@ -354,25 +432,20 @@ func parsePeers(addrs []string) ([]peer.AddrInfo, error) {
 	return infos, nil
 }
 
-// staticPeerSource feeds a fixed set of relay-capable peers to AutoRelay.
-func staticPeerSource(infos []peer.AddrInfo, num int) <-chan peer.AddrInfo {
-	ch := make(chan peer.AddrInfo, len(infos))
-	n := 0
-	for _, info := range infos {
-		if n >= num {
-			break
-		}
-		ch <- info
-		n++
-	}
-	close(ch)
-	return ch
-}
-
 func multiaddrsToStrings(addrs []multiaddr.Multiaddr) []string {
 	out := make([]string, len(addrs))
 	for i, a := range addrs {
 		out[i] = a.String()
+	}
+	return out
+}
+
+func stringsToMultiaddrs(addrs []string) []multiaddr.Multiaddr {
+	out := make([]multiaddr.Multiaddr, 0, len(addrs))
+	for _, a := range addrs {
+		if ma, err := multiaddr.NewMultiaddr(a); err == nil {
+			out = append(out, ma)
+		}
 	}
 	return out
 }

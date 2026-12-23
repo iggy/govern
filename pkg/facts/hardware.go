@@ -155,7 +155,7 @@ func GetCPUInfo() {
 	}
 }
 
-func init() {
+func gatherHardware() {
 	GetSystemUUID()
 	GetCPUInfo()
 }
