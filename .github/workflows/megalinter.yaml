@@ -28,5 +28,9 @@ jobs:
           # Override with true if you always want to lint all sources
           VALIDATE_ALL_CODEBASE: true
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # the image's go can be older than what go.mod asks for; let it fetch the right one
+          GOTOOLCHAIN: auto
+          # works, but the schema for .mega-linter.yml doesn't allow it, so it can't go in there
+          GO_REVIVE_CLI_LINT_MODE: project
           # everything else is configured in this file
           MEGALINTER_CONFIG: .config/.mega-linter.yml
