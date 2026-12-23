@@ -36,12 +36,13 @@
 package laws
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -55,7 +56,10 @@ import (
 //		Changes   []Change
 //	}
 
-type fileCommon struct {
+// FileCommon - fields shared by all file laws. This is exported (despite being
+// embedded) because goccy/go-yaml refuses to set an inline-embedded field whose
+// type is unexported ("cannot set embedded type as unexported field").
+type FileCommon struct {
 	Name    string `yaml:"name"`
 	Before  []string
 	After   []string
@@ -68,7 +72,7 @@ type fileCommon struct {
 }
 
 type FileTemplate struct {
-	fileCommon `yaml:",inline"`
+	FileCommon `yaml:",inline"`
 	// Name         string      // file path
 	// MakeDir      bool        `yaml:"make_dir"` // make the parent dir
 	// User         string      // user/uid owner of the file
@@ -84,12 +88,12 @@ type FileTemplate struct {
 	// After  []string
 }
 type FileInsert struct {
-	fileCommon `yaml:",inline"`
+	FileCommon `yaml:",inline"`
 	// Name       string
 	// MakeDir    bool `yaml:"make_dir"` // make the parent dir
-	AfterLine  string
-	BeforeLine string
-	LineNum    int64
+	AfterLine  string `yaml:"after_line"`
+	BeforeLine string `yaml:"before_line"`
+	LineNum    int64  `yaml:"line_num"`
 	Text       string
 
 	// CommonFields
@@ -99,7 +103,7 @@ type FileInsert struct {
 }
 
 type FileChange struct {
-	fileCommon `yaml:",inline"`
+	FileCommon `yaml:",inline"`
 	Search     string   `yaml:"search"`            // line to search for
 	Replace    string   `yaml:"replace,omitempty"` // line to replace with
 	Done       string   `yaml:"done"`
@@ -114,7 +118,7 @@ type FileChange struct {
 }
 
 type FileLink struct {
-	fileCommon `yaml:",inline"`
+	FileCommon `yaml:",inline"`
 	Target     string `yaml:"target"` // the target of the link
 	Symbolic   bool   `yaml:"symbolic"`
 }
@@ -137,81 +141,76 @@ func (f *FileTemplate) UnmarshalYAML(unmarshal func(interface{}) error) error {
 }
 
 // Ensure ensures that the file exists with the correct contents
-func (f *FileTemplate) Ensure(pretend bool) error {
+func (f *FileTemplate) Ensure(pretend bool) (Result, error) {
 	log.Trace().Interface("File", f).Msg("file ensure")
 
 	if f.Name == "" {
-		return fmt.Errorf("file template name not set")
+		return Result{}, fmt.Errorf("file template name not set")
 	}
 
 	// TemplatePath is resolved into Text during ParseFiles; if it's still set
 	// but Text is empty, parsing was bypassed or the resolution failed.
 	if f.TemplatePath != "" && f.Text == "" {
-		return fmt.Errorf("file template %q: template_path %q was not resolved; ensure ParseFiles ran successfully", f.Name, f.TemplatePath)
+		return Result{}, fmt.Errorf("file template %q: template_path %q was not resolved; ensure ParseFiles ran successfully", f.Name, f.TemplatePath)
 	}
 
+	existing, err := os.ReadFile(f.Name)
+	exists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Result{}, fmt.Errorf("file %s: reading: %w", f.Name, err)
+	}
+
+	mode := f.Mode
+	if mode == 0 {
+		mode = 0o644
+		if fi, err := os.Stat(f.Name); err == nil {
+			mode = fi.Mode().Perm() // keep the existing mode when none is configured
+		}
+	}
+	contentOK := exists && string(existing) == f.Text
+	modeOK := true
+	if exists && f.Mode != 0 {
+		fi, err := os.Stat(f.Name)
+		if err != nil {
+			return Result{}, fmt.Errorf("file %s: %w", f.Name, err)
+		}
+		modeOK = fi.Mode().Perm() == f.Mode.Perm()
+	}
+	if contentOK && modeOK {
+		return unchanged("file %s up to date", f.Name), nil
+	}
+
+	what := "updated"
+	if !exists {
+		what = "created"
+	} else if contentOK {
+		what = "mode changed"
+	}
 	if pretend {
-		if f.Exists() {
-			log.Info().Str("file", f.Name).Msg("file exists, skipping")
-		} else {
-			log.Info().Str("file", f.Name).Msg("file doesn't exist, would create")
-		}
-	} else {
-		// TODO make sure we aren't overwriting an existing file
-		if f.Backup && f.Exists() {
-			log.Trace().Msg("backing up file before writing")
-			err := os.Rename(f.Name, f.Name+".bak")
-			if err != nil {
-				log.Error().Err(err).Interface("file", f).Msg("failed to backup file")
-			}
-		}
-		var isDir bool
-		fi, err := os.Stat(path.Dir(f.Name))
-		if err != nil {
-			// this means the path didn't exist, so it's definitely not a dir
-			// not exactly an error, we expect this to be the case sometimes
-			log.Debug().
-				Err(err).
-				Str("file", f.Name).
-				Interface("fi", fi).
-				Msg("failed to stat dir")
-			isDir = false
-		} else {
-			isDir = fi.IsDir()
-		}
-		if f.MakeDir && !isDir {
-			err := os.MkdirAll(path.Dir(f.Name), 0755)
-			if err != nil {
-				log.Error().
-					Err(err).
-					Str("file", f.Name).
-					Msg("failed to mkdirall for file")
-			}
-		}
-		if !f.Exists() {
-			// we just always write the file, opening -< checking -> possibly writing is often slower than just writing
-			err := os.WriteFile(f.Name, []byte(f.Text), f.Mode)
-			if err != nil {
-				log.Error().Err(err).Interface("File", f).Msg("failed to write file")
-			}
-		} else {
-			log.Trace().Msg("updating file to match")
-		}
-		// ->checking -> possibly writing is often slower than just writing
-		err = os.WriteFile(f.Name, []byte(f.Text), f.Mode)
-		if err != nil {
-			log.Error().Err(err).Interface("File", f).Msg("failed to write file")
-		}
-		// } else {
-		//  	log.Trace().Msg("updating file to match")
-		// }
-		err = os.Chmod(f.Name, f.Mode)
-		if err != nil {
-			log.Error().Err(err).Msg("failed to chmod")
-		}
+		return changed("file %s would be %s", f.Name, what), nil
 	}
 
-	return nil
+	if f.MakeDir {
+		if err := os.MkdirAll(path.Dir(f.Name), 0o755); err != nil {
+			return Result{}, fmt.Errorf("file %s: making parent dir: %w", f.Name, err)
+		}
+	}
+	if f.Backup && exists && !contentOK {
+		if err := os.WriteFile(f.Name+".bak", existing, mode); err != nil {
+			return Result{}, fmt.Errorf("file %s: backing up: %w", f.Name, err)
+		}
+	}
+	if !contentOK {
+		if err := os.WriteFile(f.Name, []byte(f.Text), mode); err != nil {
+			return Result{}, fmt.Errorf("file %s: writing: %w", f.Name, err)
+		}
+	}
+	// WriteFile only applies the mode when creating, so always chmod
+	if err := os.Chmod(f.Name, mode); err != nil {
+		return Result{}, fmt.Errorf("file %s: chmod: %w", f.Name, err)
+	}
+	// TODO chown to f.User / f.Group
+	return changed("file %s %s", f.Name, what), nil
 }
 
 // Exists checks if the file exists
@@ -234,122 +233,67 @@ func (f *FileInsert) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-func (f *FileInsert) Ensure(pretend bool) error {
-	fl := log.With().Str("file insert", f.Name).Logger()
-
-	fl.Debug().Interface("fileinsert", f).Msg("")
-	if pretend {
-		fl.Info().Msg("would change file")
-		return nil
-	}
+func (f *FileInsert) Ensure(pretend bool) (Result, error) {
 	if f.AfterLine == "" && f.LineNum == -1 {
-		fl.Warn().Msg("file insert: no after_line or line_num specified")
-		return fmt.Errorf("file insert: no after_line or line_num specified")
+		return Result{}, fmt.Errorf("file insert %s: no after_line or line_num specified", f.Name)
+	}
+	lines, mode, err := readLines(f.Name)
+	if err != nil {
+		return Result{}, fmt.Errorf("file insert %s: %w", f.Name, err)
+	}
+	newLines, didChange, err := insertLines(lines, f.Text, f.LineNum, f.AfterLine)
+	if err != nil {
+		return Result{}, fmt.Errorf("file insert %s: %w", f.Name, err)
+	}
+	if !didChange {
+		return unchanged("file %s already contains the inserted text", f.Name), nil
+	}
+	if pretend {
+		return changed("file %s would have text inserted", f.Name), nil
+	}
+	if err := writeLines(f.Name, newLines, mode); err != nil {
+		return Result{}, fmt.Errorf("file insert %s: %w", f.Name, err)
+	}
+	return changed("file %s had text inserted", f.Name), nil
+}
+
+// insertLines inserts text before line lineNum (1-based; -1 to skip) and/or
+// after every line equal to afterLine ("" to skip). It is a no-op when the
+// text is already in place.
+func insertLines(lines []string, text string, lineNum int64, afterLine string) ([]string, bool, error) {
+	text = strings.TrimRight(text, "\r\n")
+	didChange := false
+
+	if lineNum != -1 {
+		switch {
+		case lineNum < 1 || lineNum > int64(len(lines))+1:
+			return nil, false, fmt.Errorf("line_num %d is outside the file (%d lines)", lineNum, len(lines))
+		case lineNum <= int64(len(lines)) && lines[lineNum-1] == text:
+			// already done
+		default:
+			i := lineNum - 1
+			lines = append(lines[:i:i], append([]string{text}, lines[i:]...)...)
+			didChange = true
+		}
 	}
 
-	if f.LineNum != -1 {
-		fp, err := os.Open(f.Name)
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to open file for scanning")
-			return err
-		}
-		defer fp.Close()
-
-		scanner := bufio.NewScanner(fp)
-		var newContent []string
-		lineN := int64(1)
-		for scanner.Scan() {
-			line := scanner.Text()
-			// fl.Info().Str("line", line).Msg("")
-			if lineN == f.LineNum && line == f.Text {
-				// replacement line already exists in file
-				fl.Debug().
-					Str("name", f.Name).
-					Int64("line_num", f.LineNum).
-					Str("text", f.Text).
-					Msg("already done")
-				return nil
+	if afterLine != "" && !slices.Contains(lines, text) {
+		found := false
+		out := make([]string, 0, len(lines)+1)
+		for _, line := range lines {
+			out = append(out, line)
+			if line == afterLine {
+				out = append(out, text)
+				found = true
 			}
-			if lineN == f.LineNum {
-				// we found our line num, so we add the text to the output and then the existing line
-				newContent = append(newContent, strings.TrimRight(f.Text, "\r\n"))
-				newContent = append(newContent, strings.TrimRight(line, "\r\n"))
-			} else {
-				newContent = append(newContent, strings.TrimRight(line, "\r\n"))
-			}
-			// fl.Info().Strs("newContent", newContent).Msg("")
-			lineN++
 		}
-		fp.Close()
-
-		fw, err := os.OpenFile(f.Name, os.O_WRONLY|os.O_TRUNC, f.Mode)
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to seek to start of file")
+		if !found {
+			return nil, false, fmt.Errorf("after_line %q not found", afterLine)
 		}
-		defer fw.Close()
-		_, err = fw.Write([]byte(strings.Join(newContent, "\n")))
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newContent to file")
-		}
-		_, err = fw.WriteString("\n")
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newline to file")
-		}
-
+		lines = out
+		didChange = true
 	}
-	if f.AfterLine != "" {
-		fp, err := os.Open(f.Name)
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to open file for scanning")
-			return err
-		}
-		defer fp.Close()
-
-		scanner := bufio.NewScanner(fp)
-		var newContent []string
-		for scanner.Scan() {
-			line := scanner.Text()
-			// fl.Info().Str("line", line).Msg("")
-			if line == f.Text {
-				// replacement line already exists in file
-				fl.Debug().
-					Str("name", f.Name).
-					Str("after_line", f.AfterLine).
-					Str("text", f.Text).
-					Msg("already done")
-				return nil
-			}
-			// if err != nil {
-			// 	fl.Error().Err(err).Msg("failed to match")
-			// }
-			if line == f.AfterLine {
-				// we found our line, so we add it and the text to the output
-				newContent = append(newContent, strings.TrimRight(line, "\r\n"))
-				newContent = append(newContent, strings.TrimRight(f.Text, "\r\n"))
-			} else {
-				newContent = append(newContent, strings.TrimRight(line, "\r\n"))
-			}
-			// fl.Info().Strs("newContent", newContent).Msg("")
-		}
-		fp.Close()
-
-		fw, err := os.OpenFile(f.Name, os.O_WRONLY|os.O_TRUNC, f.Mode)
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to seek to start of file")
-		}
-		defer fw.Close()
-		_, err = fw.Write([]byte(strings.Join(newContent, "\n")))
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newContent to file")
-		}
-		_, err = fw.WriteString("\n")
-		if err != nil {
-			fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newline to file")
-		}
-
-	}
-
-	return nil
+	return lines, didChange, nil
 }
 
 func (f *FileChange) UnmarshalYAML(unmarshal func(interface{}) error) error {
@@ -366,71 +310,78 @@ func (f *FileChange) UnmarshalYAML(unmarshal func(interface{}) error) error {
 }
 
 // TODO handle \r's
-func (f *FileChange) Ensure(pretend bool) error {
-	fl := log.With().Str("file change", f.Name).Logger() // function logger adds some extra info
-
-	fl.Debug().Interface("filechange", f).Msg("")
+func (f *FileChange) Ensure(pretend bool) (Result, error) {
+	if f.Search == "" {
+		return Result{}, fmt.Errorf("file change %s: search is not set", f.Name)
+	}
+	lines, mode, err := readLines(f.Name)
+	if err != nil {
+		return Result{}, fmt.Errorf("file change %s: %w", f.Name, err)
+	}
+	newLines, didChange, err := changeLines(lines, f.Search, f.Replace, f.Done)
+	if err != nil {
+		return Result{}, fmt.Errorf("file change %s: %w", f.Name, err)
+	}
+	if !didChange {
+		return unchanged("file %s needs no change", f.Name), nil
+	}
 	if pretend {
-		fl.Info().Msg("would change file")
-		return nil
+		return changed("file %s would be changed", f.Name), nil
 	}
-	if f.Search == "" && f.Replace == "" {
-		fl.Warn().Str("name", f.Name).Msg("failed to ensure filechange, search and replace not set")
-		return nil
+	if err := writeLines(f.Name, newLines, mode); err != nil {
+		return Result{}, fmt.Errorf("file change %s: %w", f.Name, err)
 	}
-	fp, err := os.Open(f.Name)
+	return changed("file %s changed", f.Name), nil
+}
+
+// changeLines applies a regex search/replace to every matching line. It is a
+// no-op if any line already equals replace or contains done.
+func changeLines(lines []string, search, replace, done string) ([]string, bool, error) {
+	rgx, err := regexp.Compile(search)
 	if err != nil {
-		fl.Error().Err(err).Str("file", f.Name).Msg("failed to open file for scanning")
-		return err
+		return nil, false, fmt.Errorf("invalid search regex: %w", err)
 	}
-	defer fp.Close()
-
-	scanner := bufio.NewScanner(fp)
-	var newContent []string
-	for scanner.Scan() {
-		line := scanner.Text()
-		// fl.Info().Str("line", line).Msg("")
-
-		// if we already have the replacement line or the done text, we don't need to keep going
-		if line == f.Replace || strings.Contains(line, f.Done) {
-			// replacement line already exists in file
-			fl.Debug().
-				Str("name", f.Name).
-				Str("search", f.Search).
-				Str("replace", f.Replace).
-				Msg("already done")
-			return nil
+	for _, line := range lines {
+		if line == replace || (done != "" && strings.Contains(line, done)) {
+			return lines, false, nil
 		}
-		match, err := regexp.MatchString(f.Search, line)
-		if err != nil {
-			fl.Error().Err(err).Msg("failed to match")
+	}
+	didChange := false
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = line
+		if rgx.MatchString(line) {
+			out[i] = rgx.ReplaceAllString(line, replace)
+			didChange = didChange || out[i] != line
 		}
-		if match {
-			rgx := regexp.MustCompile(f.Search)
-			repl := rgx.ReplaceAllString(line, f.Replace)
-			newContent = append(newContent, strings.TrimRight(repl, "\r\n"))
-		} else {
-			newContent = append(newContent, strings.TrimRight(line, "\r\n"))
-		}
-		// fl.Info().Strs("newContent", newContent).Msg("")
 	}
-	fp.Close()
+	return out, didChange, nil
+}
 
-	fw, err := os.OpenFile(f.Name, os.O_WRONLY|os.O_TRUNC, f.Mode)
+// readLines returns a file's lines (without line endings) and its mode.
+func readLines(name string) ([]string, fs.FileMode, error) {
+	fi, err := os.Stat(name)
 	if err != nil {
-		fl.Error().Err(err).Str("file", f.Name).Msg("failed to seek to start of file")
+		return nil, 0, err
 	}
-	defer fw.Close()
-	_, err = fw.Write([]byte(strings.Join(newContent, "\n")))
+	data, err := os.ReadFile(name)
 	if err != nil {
-		fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newContent to file")
+		return nil, 0, err
 	}
-	_, err = fw.WriteString("\n")
-	if err != nil {
-		fl.Error().Err(err).Str("file", f.Name).Msg("failed to write newline to file")
+	text := strings.TrimRight(string(data), "\n")
+	if text == "" {
+		return nil, fi.Mode().Perm(), nil
 	}
+	lines := strings.Split(text, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], "\r")
+	}
+	return lines, fi.Mode().Perm(), nil
+}
 
-	return nil
+// writeLines writes lines back to a file with a trailing newline.
+func writeLines(name string, lines []string, mode fs.FileMode) error {
+	return os.WriteFile(name, []byte(strings.Join(lines, "\n")+"\n"), mode)
 }
 
 func (f *FileLink) UnmarshalYAML(unmarshal func(interface{}) error) error {
@@ -443,45 +394,34 @@ func (f *FileLink) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-func (f *FileLink) Ensure(pretend bool) error {
-	fl := log.With().Str("file link", f.Name).Logger() // function logger adds some extra info
-	if pretend {
-		fl.Info().Str("target", f.Target).Msg("would link")
-	} else {
-		// Check if link already exists
-		linkInfo, err := os.Lstat(f.Name)
-		if err == nil {
-			// File exists, check if it's already the correct symlink
-			if linkInfo.Mode()&os.ModeSymlink != 0 {
-				existingTarget, err := os.Readlink(f.Name)
-				if err != nil {
-					fl.Error().Err(err).Msg("failed to read existing symlink")
-					return err
-				}
-				if existingTarget == f.Target {
-					fl.Debug().Str("target", f.Target).Msg("symlink already correct")
-					return nil
-				}
-				// Symlink exists but points to wrong target
-				fl.Warn().Str("existing_target", existingTarget).Str("desired_target", f.Target).Msg("symlink exists with different target, skipping")
-				return nil
-			} else {
-				// Destination exists but is not a symlink
-				fl.Warn().Msg("destination exists but is not a symlink, skipping")
-				return nil
-			}
-		} else if !os.IsNotExist(err) {
-			fl.Error().Err(err).Msg("failed to check if link exists")
-			return err
-		}
-
-		// Create the symlink
-		err = os.Symlink(f.Target, f.Name)
-		if err != nil {
-			fl.Error().Err(err).Str("target", f.Target).Msg("failed to symlink")
-			return err
-		}
-		fl.Info().Str("target", f.Target).Msg("symlink created")
+func (f *FileLink) Ensure(pretend bool) (Result, error) {
+	if !f.Symbolic {
+		return Result{}, fmt.Errorf("file link %s: hard links are not implemented yet", f.Name)
 	}
-	return nil
+	linkInfo, err := os.Lstat(f.Name)
+	switch {
+	case err == nil && linkInfo.Mode()&os.ModeSymlink != 0:
+		existingTarget, err := os.Readlink(f.Name)
+		if err != nil {
+			return Result{}, fmt.Errorf("file link %s: reading existing symlink: %w", f.Name, err)
+		}
+		if existingTarget == f.Target {
+			return unchanged("symlink %s already points to %s", f.Name, f.Target), nil
+		}
+		log.Warn().Str("link", f.Name).Str("existing_target", existingTarget).Str("desired_target", f.Target).Msg("symlink exists with different target, skipping")
+		return unchanged("symlink %s points to %s, not %s (not corrected)", f.Name, existingTarget, f.Target), nil
+	case err == nil:
+		log.Warn().Str("link", f.Name).Msg("destination exists but is not a symlink, skipping")
+		return unchanged("%s exists and is not a symlink (not corrected)", f.Name), nil
+	case !os.IsNotExist(err):
+		return Result{}, fmt.Errorf("file link %s: %w", f.Name, err)
+	}
+
+	if pretend {
+		return changed("symlink %s -> %s would be created", f.Name, f.Target), nil
+	}
+	if err := os.Symlink(f.Target, f.Name); err != nil {
+		return Result{}, fmt.Errorf("file link %s: %w", f.Name, err)
+	}
+	return changed("symlink %s -> %s created", f.Name, f.Target), nil
 }

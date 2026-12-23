@@ -1,0 +1,22 @@
+---
+# Package repositories. The state sub-key (present/absent) is mapped onto each
+# repo's State field by the parser, so dependency refs use that state, e.g.
+# package_repos::present::extra. Repos are most meaningful on alpine; the
+# `present:` key is emitted unconditionally so the file is always valid yaml.
+
+package_repos:
+  present:
+{{ if eq .facts.Distro.Family "alpine" }}
+    - name: community
+      key: https://example.invalid/keys/community.rsa.pub
+      contents: http://dl-cdn.alpinelinux.org/alpine/edge/community
+{{ end }}
+    - name: extra
+      key: https://example.invalid/keys/extra.rsa.pub
+      contents: https://packages.example.invalid/extra/main
+  absent:
+{{ if eq .facts.Distro.Family "alpine" }}
+    # a repo from an older release we no longer want configured
+    - name: community
+      contents: http://dl-cdn.alpinelinux.org/alpine/v3.20/community
+{{ end }}

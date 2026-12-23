@@ -1,0 +1,18 @@
+# Shared variables, available to every laws file as .vars.<name>
+# Loaded from _variables.yaml in the laws directory (this file is never parsed
+# as a laws file itself). Reference in templates like:
+#   {{ .vars.dns_search }}
+#   {{ get .vars.workers .facts.Hostname }}
+#   {{ if hasKey .vars.controllers .facts.Hostname }}
+
+dns_search: example.lab
+
+# host -> last octet maps, the same pattern the real configs use to template
+# per-host IP addresses with `get`/`hasKey`
+controllers:
+  ctl0: "10"
+  ctl1: "11"
+
+workers:
+  wkr0: "20"
+  wkr1: "21"

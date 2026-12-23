@@ -1,0 +1,70 @@
+---
+# All four file law sub-types: templates, inserts, changes, links.
+# For every file law, `name` is the path on disk.
+
+files:
+
+  # Whole files rendered from a template (inline `text`, or `template_path`
+  # pointing at a separate template file).
+  templates:
+    - name: /etc/govern-managed
+      user: root
+      group: root
+      mode: 0644
+      text: |
+        # managed by govern
+        hostname: {{ .facts.Hostname }}
+        distro:   {{ .facts.Distro.Name }} ({{ .facts.Distro.Family }})
+        search:   {{ .vars.dns_search }}
+
+    - name: /root/.config/example/app.conf
+      # create parent directories if they don't exist
+      make_dir: true
+      # back up an existing file to <name>.bak before overwriting
+      backup: true
+      text: |
+        # managed by govern
+        greeting = hello from {{ .facts.Hostname }}
+
+    - name: /etc/motd
+      # render the contents from an external template file instead of inline
+      # text. The path is relative to the laws directory (or absolute).
+      template_path: templates/motd.tmpl
+
+    # Mesh data: every member of this node's mesh, with its roles and IPs.
+    # `.mesh` is empty (nil) on a node that isn't a mesh member, so the
+    # mesh part is guarded; unguarded, the render fails there instead.
+    - name: /etc/govern-mesh-members
+      text: |
+        # managed by govern
+        {{- if .mesh }}
+        {{- range .mesh.Members }}
+        {{ .Hostname }} roles={{ join "," .Roles }} primary={{ .Facts.PrimaryIP }} ips={{ join "," .Facts.IPs }}
+        {{- end }}
+        {{- else }}
+        # this node is not a mesh member
+        {{- end }}
+
+  # Insert a line into an existing file, anchored either after a matching line
+  # (after_line) or at a 1-based line number (line_num).
+  inserts:
+    - name: /etc/crontabs/root
+      line_num: 1
+      text: MAILTO=admin@{{ .vars.dns_search }}
+    - name: /etc/ssh/sshd_config
+      after_line: "#PermitRootLogin prohibit-password"
+      text: "PermitRootLogin yes"
+
+  # Search/replace edits to existing files. `search` is a regex; `done` is an
+  # optional substring used to detect an already-applied change (handy when
+  # `replace` contains capture-group back-references).
+  changes:
+    - name: /etc/default/grub
+      search: GRUB_CMDLINE_LINUX_DEFAULT="(.*)"
+      replace: GRUB_CMDLINE_LINUX_DEFAULT="$1 mitigations=off"
+      done: mitigations=off
+
+  # Symlinks. `target` is what the link points at; `symbolic` defaults to true.
+  links:
+    - name: /etc/localtime
+      target: /usr/share/zoneinfo/UTC

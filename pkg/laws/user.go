@@ -33,6 +33,7 @@ package laws
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,7 +56,7 @@ type User struct {
 	Shell          string   ``                       // the system shell
 	System         bool     ``                       // whether this is a system user or not
 	Exists         bool     ``                       // Whether the user should exist on the system or not
-	ExtraGroups    []string ``                       // required extra group names
+	ExtraGroups    []string `yaml:"extra_groups"`    // required extra group names
 	OptionalGroups []string `yaml:"optional_groups"` // if these groups exist already, add the user to them, otherwise ignore
 	// CommonFields            //`yaml:",inline"` // CommonFields `yaml:"commonfields,inline"` // fields that are supported for everything, mostly dep related
 	Name   string
@@ -84,56 +85,54 @@ func (u *User) UnmarshalYAML(unmarshal func(interface{}) error) error {
 // Common internet wisdom says I should be talking to pam, but Alpine doesn't use pam
 func (u *User) GetPassword() (string, error) {
 	shadowFile, err := os.Open("/etc/shadow")
-	passwd := ""
 	if err != nil {
-		log.Error().Err(err).Msg("Failed to open shadow file")
-		return "", err
+		return "", fmt.Errorf("opening shadow file: %w", err)
 	}
+	defer shadowFile.Close()
+
+	passwd := ""
 	scanner := bufio.NewScanner(shadowFile)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, u.Name) {
-			// Facts.Distro.Version = fmt.Sprint(strings.Split(line, "=")[1])
-			userLine := strings.Split(line, ":")
-			passwd = userLine[1]
+		if strings.HasPrefix(line, u.Name+":") {
+			passwd = strings.Split(line, ":")[1]
 		}
 	}
 	if err = scanner.Err(); err != nil {
-		log.Error().Err(err).Msg("failed to find user in shadow file")
-		return "", err
+		return "", fmt.Errorf("reading shadow file: %w", err)
 	}
 
 	return passwd, nil
 }
 
 // Create - create the user
-func (u *User) Create() {
-	var args []string
+func (u *User) Create() error {
 	var cmd *exec.Cmd
 	var stdOut bytes.Buffer
 	var stdErr bytes.Buffer
 
 	log.Debug().Msg("Creating user")
 
-	if facts.Facts.Distro.Family == "alpine" {
+	switch facts.Facts.Distro.Family {
+	case "alpine":
 		log.Debug().Msg("on Alpine, using adduser")
 		// TODO handle optionalgroups, extragroups, system, password
 		// adduser expects the group to be a name not a gid
 		group, err := user.LookupGroupId(fmt.Sprintf("%d", u.GID))
 		if err != nil {
-			log.Error().Err(err).Uint64("gid", u.GID).Msg("failed to lookup group name from GID")
+			return fmt.Errorf("looking up group name for gid %d: %w", u.GID, err)
 		}
-		args = append(args,
+		args := []string{
 			"-u", fmt.Sprintf("%d", u.UID),
 			"-s", u.Shell,
 			"-G", group.Name,
 			"-D",
 			"-g", u.Fullname,
 			"-h", u.HomeDir,
-		)
-		args = append(args, u.Name)
+			u.Name,
+		}
 		cmd = exec.Command("adduser", args...)
-	} else if facts.Facts.Distro.Family == "debian" {
+	case "debian":
 		log.Debug().Msg("on a debian based system, using useradd")
 		args := []string{
 			"-u", fmt.Sprintf("%d", u.UID),
@@ -142,64 +141,70 @@ func (u *User) Create() {
 			"-c", u.Fullname,
 			"-d", u.HomeDir,
 			"-p", u.Password,
+			u.Name,
 		}
-		args = append(args, u.Name)
 		cmd = exec.Command("useradd", args...)
+	default:
+		return fmt.Errorf("don't know how to create users on distro family %q", facts.Facts.Distro.Family)
 	}
-	log.Debug().Strs("args", args).Msg("calling add user command with args")
+	log.Debug().Strs("args", cmd.Args).Msg("calling add user command with args")
 	cmd.Stdout = &stdOut
-	cmd.Stdout = &stdErr
-	err := cmd.Run()
-	if err != nil {
-		log.Fatal().Err(err).Str("stdout", stdOut.String()).Str("stderr", stdErr.String()).Msg("failed to create user")
+	cmd.Stderr = &stdErr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s failed: %w: %s", cmd.Args[0], err, strings.TrimSpace(stdErr.String()))
 	}
 	log.Debug().Str("stdout", stdOut.String()).Str("stderr", stdErr.String()).Msg("add user command output")
-
+	return nil
 }
 
 // Ensure - ensure the user exists, if not create it
-func (u *User) Ensure(pretend bool) error {
+func (u *User) Ensure(pretend bool) (Result, error) {
 	log.Trace().Interface("user", u).Msgf("ensuring user: %s (%d:%d)", u.Name, u.UID, u.GID)
 	eu, err := user.Lookup(u.Name)
-	switch err.(type) {
-	case user.UnknownUserError:
+	if err != nil {
+		var unknown user.UnknownUserError
+		if !errors.As(err, &unknown) {
+			return Result{}, fmt.Errorf("user %s: lookup: %w", u.Name, err)
+		}
 		if pretend {
-			log.Info().Msg("user doesn't exist, creating")
-		} else {
-			log.Trace().Msg("user doesn't exist, creating")
-			u.Create()
+			return changed("user %s would be created", u.Name), nil
 		}
-	default: // Probably nil (user exists)
-		if pretend {
-			log.Info().Msg("user exists, updating if necessary")
+		if err := u.Create(); err != nil {
+			return Result{}, fmt.Errorf("user %s: %w", u.Name, err)
 		}
-		log.Debug().Interface("eu", eu).Err(err).Msg("user exists, making sure it matches")
-		if eu.Uid != strconv.FormatUint(u.UID, 10) {
-			log.Info().Str("existing UID", eu.Uid).Uint64("wanted UID", u.UID).Msg("UID doesn't match, changing")
-		}
-		if eu.Gid != strconv.FormatUint(u.GID, 10) {
-			log.Info().Str("existing GID", eu.Gid).Uint64("wanted GID", u.GID).Msg("GID doesn't match, changing")
-		}
-		if u.HomeDir != "" && strings.TrimSpace(eu.HomeDir) != strings.TrimSpace(u.HomeDir) {
-			log.Info().Str("existing homedir", eu.HomeDir).Str("wanted homedir", u.HomeDir).Msg("homedir doesn't match, changing")
-		}
-		if u.Fullname != "" && eu.Name != u.Fullname {
-			log.Info().Str("existing fullname", eu.Name).Str("wanted fullname", u.Fullname).Msg("fullname doesn't match, changing")
-		}
-		pwd, perr := u.GetPassword()
-		if perr != nil {
-			return perr
-		}
-		if u.Password != "" && pwd != u.Password {
-			log.Info().Str("u.Password", u.Password).Str("user", u.Name).Msg("password doesn't match, changing")
-			// TODO
-		}
-		// system field is only interesting when creating new users
-		// if eu.System != u.System {
-		// log.Debug().Str("eu.System", eu.System).Str("u.System", u.System).Msg("System doesn't match, changing")
-		// }
+		return changed("user %s created", u.Name), nil
 	}
-	return nil
+
+	// The user exists. Modifying existing users isn't implemented yet, so
+	// report any drift rather than silently claiming success.
+	var drift []string
+	if u.UID != ^uint64(0) && eu.Uid != strconv.FormatUint(u.UID, 10) {
+		drift = append(drift, fmt.Sprintf("uid %s != %d", eu.Uid, u.UID))
+	}
+	if u.GID != ^uint64(0) && eu.Gid != strconv.FormatUint(u.GID, 10) {
+		drift = append(drift, fmt.Sprintf("gid %s != %d", eu.Gid, u.GID))
+	}
+	if u.HomeDir != "" && strings.TrimSpace(eu.HomeDir) != strings.TrimSpace(u.HomeDir) {
+		drift = append(drift, fmt.Sprintf("home %s != %s", eu.HomeDir, u.HomeDir))
+	}
+	if u.Fullname != "" && eu.Name != u.Fullname {
+		drift = append(drift, fmt.Sprintf("fullname %q != %q", eu.Name, u.Fullname))
+	}
+	if u.Password != "" {
+		pwd, err := u.GetPassword()
+		if err != nil {
+			return Result{}, fmt.Errorf("user %s: %w", u.Name, err)
+		}
+		if pwd != u.Password {
+			drift = append(drift, "password differs")
+		}
+	}
+	// system field is only interesting when creating new users
+	if len(drift) > 0 {
+		log.Warn().Str("user", u.Name).Strs("drift", drift).Msg("user exists but differs; modifying users is not implemented yet")
+		return unchanged("user %s exists but differs (not corrected): %s", u.Name, strings.Join(drift, ", ")), nil
+	}
+	return unchanged("user %s exists", u.Name), nil
 }
 
 // Group - a group the system should have
@@ -214,73 +219,58 @@ type Group struct {
 }
 
 // Ensure - check if the group exists
-func (g *Group) Ensure(pretend bool) error {
+func (g *Group) Ensure(pretend bool) (Result, error) {
 	log.Trace().Msgf("Group.Ensure(): %s", g.Name)
 	grp, err := user.LookupGroup(g.Name)
-	// log.Debug().Interface("grp", grp).Interface("g", g).Str("g.gid", fmt.Sprintf("%d", g.GID)).Str("grp.gid", grp.Gid).Msg("grp lookup")
-	switch err.(type) {
-	case user.UnknownGroupError:
-		// group doesn't exist, create it
+	if err != nil {
+		var unknown user.UnknownGroupError
+		if !errors.As(err, &unknown) {
+			return Result{}, fmt.Errorf("group %s: lookup: %w", g.Name, err)
+		}
 		if pretend {
-			log.Info().Msgf("group will be created: %s", g.Name)
-		} else {
-			err = g.Create()
-			if err != nil {
-				log.Error().Err(err).Msg("failed to create group")
-				return err
-			}
+			return changed("group %s would be created", g.Name), nil
 		}
-	case nil:
-		// group exists, check it
-		if grp.Gid == fmt.Sprintf("%d", g.GID) {
-			if pretend {
-				log.Info().Msgf("group exists: %s", g.Name)
-			}
-		} else {
-			log.Debug().Msg("group exists, but GID doesn't match")
+		if err := g.Create(); err != nil {
+			return Result{}, fmt.Errorf("group %s: %w", g.Name, err)
 		}
-	default:
-		// some other kind of error
-		log.Error().Err(err).Msg("failed to lookup group")
-		return err
+		return changed("group %s created", g.Name), nil
 	}
-	log.Trace().Msgf("group group: %#v - %#v", g, grp)
-	return nil
+	if grp.Gid != fmt.Sprintf("%d", g.GID) {
+		log.Warn().Str("group", g.Name).Str("gid", grp.Gid).Uint64("wanted", g.GID).Msg("group exists but GID differs; modifying groups is not implemented yet")
+		return unchanged("group %s exists but gid %s != %d (not corrected)", g.Name, grp.Gid, g.GID), nil
+	}
+	return unchanged("group %s exists", g.Name), nil
 }
 
 // Create - create a group
 func (g *Group) Create() error {
 	var stdOut bytes.Buffer
 	var stdErr bytes.Buffer
-	var args []string
 	var cmd *exec.Cmd
 
 	log.Trace().Msgf("Group.Create(): %s", g.Name)
 	switch facts.Facts.Distro.Family {
 	case "alpine":
-		args = append(args, "-g", fmt.Sprintf("%d", g.GID))
+		args := []string{"-g", fmt.Sprintf("%d", g.GID)}
 		if g.System {
 			args = append(args, "-S")
 		}
-		args = append(args, g.Name)
-		log.Trace().Interface("args", args).Msg("group create() args")
-		cmd = exec.Command("addgroup", args...)
+		cmd = exec.Command("addgroup", append(args, g.Name)...)
 	case "debian":
 		args := []string{"-g", fmt.Sprintf("%d", g.GID)}
 		if g.System {
 			args = append(args, "-r")
 		}
-		args = append(args, g.Name)
-		log.Trace().Interface("args", args).Msg("group create() args")
-		cmd = exec.Command("groupadd", args...)
+		cmd = exec.Command("groupadd", append(args, g.Name)...)
+	default:
+		return fmt.Errorf("don't know how to create groups on distro family %q", facts.Facts.Distro.Family)
 	}
-	log.Debug().Strs("args", args).Msg("calling add group command with args")
+	log.Debug().Strs("args", cmd.Args).Msg("calling add group command with args")
 
 	cmd.Stdout = &stdOut
 	cmd.Stderr = &stdErr
-	err := cmd.Run()
-	if err != nil {
-		log.Fatal().Err(err).Msg("failed to create group")
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s failed: %w: %s", cmd.Args[0], err, strings.TrimSpace(stdErr.String()))
 	}
 	log.Debug().
 		Str("stdout", stdOut.String()).

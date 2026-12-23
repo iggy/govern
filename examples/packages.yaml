@@ -1,0 +1,28 @@
+---
+# Packages to install. Note the `installed:` state sub-key is emitted
+# unconditionally so the list is always valid yaml; templating only gates
+# individual entries. Keep the state sub-key outside any template conditional --
+# if it only renders on some hosts, the entries below it become a bare sequence
+# under `packages:` on the other hosts and fail to parse.
+
+packages:
+  installed:
+    - name: tmux
+    - name: htop
+    - name: fish
+    - name: curl
+    - name: chrony
+
+    # facts-conditional entries: only added on the matching distro family
+{{ if eq .facts.Distro.Family "debian" }}
+    - name: build-essential
+{{ end }}
+{{ if eq .facts.Distro.Family "alpine" }}
+    - name: alpine-sdk
+    - name: linux-lts
+{{ end }}
+
+    # a package that depends on another law having run first
+    - name: git
+      after:
+        - scripts::run::announce

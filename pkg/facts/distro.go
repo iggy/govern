@@ -199,7 +199,7 @@ func initSystem() string {
 	return "systemd"
 }
 
-func init() {
+func gatherDistro() {
 	Facts.InitSystem = initSystem()
 	if DistroAlpine() {
 		return

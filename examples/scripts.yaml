@@ -1,0 +1,15 @@
+---
+# Scripts to run. Scripts live under scripts.run. `shell` defaults to /bin/sh.
+
+scripts:
+  run:
+    - name: announce
+      shell: /bin/sh
+      script: |
+        echo "govern is configuring $(hostname)"
+
+    - name: report-distro
+      shell: /bin/sh
+      # facts are available in the rendered script body too
+      script: |
+        echo "distro family: {{ .facts.Distro.Family }}"

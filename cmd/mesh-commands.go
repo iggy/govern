@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -19,19 +20,30 @@ import (
 var (
 	meshControl string // local control socket address
 
-	meshTargetAll   bool     // broadcast to every node
-	meshTargetHosts []string // broadcast, but only these hostnames act
-	meshTargetPeers []string // targeted RPC to these specific peer IDs
+	meshTargetAll   bool     // every member
+	meshTargetHosts []string // members with these hostnames
+	meshTargetPeers []string // members with these peer IDs
+	meshTargetRoles []string // members admitted with these roles
 	meshTimeout     int      // seconds to wait for results
+
+	meshAsync      bool          // start the job and return its ID
+	meshWatch      bool          // stream output while waiting
+	meshMaxRuntime time.Duration // signed cap on how long targets run the job
 )
 
 // addTargetFlags wires the common targeting flags onto a command.
 func addTargetFlags(c *cobra.Command) {
 	c.Flags().StringVar(&meshControl, "control", "127.0.0.1:8008", "Local node control socket (host:port)")
-	c.Flags().BoolVar(&meshTargetAll, "all", false, "Apply to all nodes in the mesh (broadcast)")
-	c.Flags().StringSliceVar(&meshTargetHosts, "target", nil, "Broadcast but only act on these hostnames")
-	c.Flags().StringSliceVar(&meshTargetPeers, "peer", nil, "Send directly to these peer IDs (targeted RPC)")
-	c.Flags().IntVar(&meshTimeout, "timeout", 30, "Seconds to wait for results")
+	c.Flags().BoolVar(&meshTargetAll, "all", false, "Run on every member of the mesh")
+	c.Flags().StringSliceVar(&meshTargetHosts, "target", nil, "Run on members with these hostnames")
+	c.Flags().StringSliceVar(&meshTargetPeers, "peer", nil, "Run on members with these peer IDs")
+	c.Flags().StringSliceVar(&meshTargetRoles, "role", nil, "Run on members admitted with these roles")
+	addOperatorKeyFlag(c)
+	c.Flags().IntVar(&meshTimeout, "timeout", 30, "Seconds to wait for results (the job keeps running after that; see `mesh job wait`)")
+	c.Flags().BoolVar(&meshAsync, "async", false, "Start the job and print its ID without waiting for results")
+	c.Flags().BoolVar(&meshWatch, "watch", false, "Print output live, prefixed with each member's hostname, while waiting")
+	c.Flags().DurationVar(&meshMaxRuntime, "max-runtime", mesh.DefaultMaxRuntime, "Members stop the job after this long")
+	c.MarkFlagsMutuallyExclusive("async", "watch")
 }
 
 func meshClient() *mesh.Client {
@@ -46,54 +58,92 @@ func printJSON(v interface{}) {
 	fmt.Println(string(out))
 }
 
-// runCommand dispatches a built Command according to the targeting flags:
-//   - --peer  → targeted RPC (Dispatch) to specific peers
-//   - --all / --target → broadcast and collect
-//   - neither → run on the local node only
+// runCommand signs a Command with the operator key and starts it as a job
+// according to the targeting flags. --all, --target, --peer and --role combine
+// (a member matching any of them is selected) and are resolved by the local
+// node against its membership table. With none of them the command runs on the
+// local node only. Unless --async, it waits up to --timeout for results. Exits
+// non-zero if any member failed, didn't answer or is still running, or a
+// selector matched no member.
 func runCommand(cmdType mesh.CommandType, payload interface{}) {
 	payloadData, err := json.Marshal(payload)
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to marshal payload")
 	}
+	key := loadOperatorKey()
+	client := meshClient()
+	status := localStatus(client)
 
-	command := mesh.Command{Type: cmdType, Payload: payloadData}
+	target := mesh.Target{All: meshTargetAll, Hostnames: meshTargetHosts, PeerIDs: meshTargetPeers, Roles: meshTargetRoles}
+	if target.IsEmpty() {
+		target = mesh.Target{PeerIDs: []string{status.PeerID}}
+	}
+	signed, err := mesh.SignCommand(mesh.Command{
+		Type: cmdType, Payload: payloadData, Target: target, Cluster: status.Cluster,
+		MaxRuntime: int64(meshMaxRuntime.Seconds()),
+	}, key)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to sign command")
+	}
 
 	timeout := time.Duration(meshTimeout) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+10*time.Second)
 	defer cancel()
+	opts := mesh.JobRequestOptions{Wait: !meshAsync, Timeout: timeout}
 
-	client := meshClient()
-
-	switch {
-	case len(meshTargetPeers) > 0:
-		command.Target.PeerIDs = meshTargetPeers
-		results, err := client.Dispatch(ctx, command, timeout)
-		if err != nil {
-			log.Fatal().Err(err).Msg("dispatch failed")
-		}
-		printJSON(results)
-
-	case meshTargetAll || len(meshTargetHosts) > 0:
-		command.Target = mesh.Target{All: meshTargetAll, Hostnames: meshTargetHosts}
-		results, err := client.Broadcast(ctx, command, timeout)
-		if err != nil {
-			log.Fatal().Err(err).Msg("broadcast failed")
-		}
-		printJSON(results)
-
-	default:
-		result, err := client.ExecuteLocal(ctx, command, timeout)
-		if err != nil {
-			log.Fatal().Err(err).Msg("local execution failed")
-		}
-		printJSON(result)
+	var p *outputPrinter
+	var onEvent func(mesh.JobEvent)
+	if meshWatch {
+		p = newOutputPrinter()
+		onEvent = p.event
 	}
+	job, err := client.StartJob(ctx, signed, opts, onEvent)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to start job")
+	}
+	finishJob(job, p, meshAsync)
+}
+
+// finishJob prints a job's status and exits non-zero if it failed. started
+// means the caller only waited for the job to start.
+func finishJob(job *mesh.JobStatus, p *outputPrinter, started bool) {
+	if p != nil {
+		p.finish(job)
+	} else {
+		printJSON(job)
+	}
+	switch {
+	case started:
+		fmt.Fprintf(os.Stderr, "job %s started; follow it with: govern mesh job watch %s\n", job.ID, job.ID)
+		if job.StartFailed() {
+			os.Exit(1)
+		}
+	case !job.Done():
+		fmt.Fprintf(os.Stderr, "job %s is still running on %d member(s); wait for it with: govern mesh job wait %s\n",
+			job.ID, len(job.Pending), job.ID)
+		os.Exit(1)
+	case job.Failed():
+		os.Exit(1)
+	}
+}
+
+// localStatus fetches the local node's status (for its PeerID and cluster).
+func localStatus(client *mesh.Client) *mesh.MeshStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	status, err := client.GetStatus(ctx)
+	if err != nil {
+		log.Fatal().Err(err).Msg("cannot reach the local node")
+	}
+	return status
 }
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Get mesh status",
-	Long:  `Show the local node's view of the mesh: its identity, addresses, and known peers. There is no leader – this is simply what this node currently knows.`,
+	Long: `Show the local node's view of the mesh: its identity, addresses, and every
+member in its membership table. There is no leader – this is simply what this
+node currently knows.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -107,8 +157,9 @@ var statusCmd = &cobra.Command{
 
 var nodesCmd = &cobra.Command{
 	Use:   "nodes",
-	Short: "List known mesh peers",
-	Long:  `List the peers the local node has discovered in the mesh.`,
+	Short: "List mesh members",
+	Long: `List every member in the local node's membership table, including members
+that are currently offline (connection "none", with when they were last seen).`,
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -131,8 +182,9 @@ var execCmd = &cobra.Command{
 	Use:   "exec",
 	Short: "Execute a command across the mesh",
 	Long: `Execute a shell command. By default it runs on the local node only.
-Use --all to run on every node, --target to restrict to hostnames, or --peer to
-send directly to specific peers.`,
+Use --all, --target=<hostname>, --peer=<peer id> and/or --role=<role> to run
+it on members of the mesh instead. The command is signed with your operator key
+(--operator-key); members refuse anything not signed by a trusted operator.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		if meshExecCommand == "" {
 			log.Fatal().Msg("command is required (use --command)")
@@ -158,7 +210,7 @@ var meshFactsCmd = &cobra.Command{
 	Use:   "facts",
 	Short: "Query facts across the mesh",
 	Long: `Query system facts. By default it queries the local node only. Use --all,
---target, or --peer to query other nodes.`,
+--target, --peer and/or --role to query members of the mesh.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		runCommand(mesh.CommandTypeFacts, mesh.FactsPayload{Categories: meshFactsCategories})
 	},
@@ -173,7 +225,7 @@ var meshApplyCmd = &cobra.Command{
 	Use:   "apply",
 	Short: "Apply laws across the mesh",
 	Long: `Apply governance laws. By default it applies on the local node only. Use
---all, --target, or --peer to apply on other nodes.`,
+--all, --target, --peer and/or --role to apply on members of the mesh.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		if len(meshApplyFiles) == 0 {
 			log.Fatal().Msg("at least one law file is required (use --files)")

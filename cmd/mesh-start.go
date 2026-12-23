@@ -34,7 +34,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -46,12 +45,14 @@ import (
 )
 
 var (
-	meshListenAddrs   []string
-	meshBootstrap     []string
-	meshRendezvous    string
-	meshControlAddr   string
-	meshDataDir       string
-	meshPrivate       bool
+	meshListenAddrs []string
+	meshSeeds       []string
+	meshCluster     string
+	meshControlAddr string
+	meshDataDir     string
+	meshPrivate     bool
+	meshNoMDNS      bool
+	meshJobRetain   time.Duration
 )
 
 // startCmd represents the start command
@@ -61,41 +62,60 @@ var startCmd = &cobra.Command{
 	Long: `Start a govern mesh node.
 
 The mesh is masterless: there is no leader, no quorum, and no shared cluster
-state. Nodes discover each other over mDNS (LAN) and a Kademlia DHT (WAN),
-traverse NAT via hole punching and relays, and communicate over encrypted
-libp2p streams. Any node with a routable address can serve as a bootstrap/relay
-peer for NAT'd nodes – such peers hold no authority over the mesh.
+state beyond a membership table every node keeps a full copy of. Each node
+publishes a record about itself, signed with its identity key; records are
+exchanged whenever two nodes connect and refreshed by heartbeat. The table is
+persisted in the data dir, so after the first start every known member acts as
+a seed and start order does not matter. Every node stays connected to every
+member, retrying unreachable ones forever. Public members relay for NAT'd ones.
+
+The mesh is closed: only nodes an operator admitted can connect, and every
+command must be signed by a trusted operator key. A node must join before it
+can start (see "govern mesh admit --help" for the first node):
+
+  govern mesh init               # on the new node: prints its peer id
+  govern mesh admit <peer id>    # on an operator machine: prints a join token
+  govern mesh join <token>       # on the new node
+  govern mesh start
+
+The token records the cluster and seeds, so --cluster and --seed are only
+needed to override them. mDNS finds members of the same cluster on the LAN.
 
 Examples:
-  # First/seed node on a public address (others bootstrap from it)
+  # A node with fixed ports (e.g. a public VPS that relays for NAT'd nodes)
   govern mesh start --listen=/ip4/0.0.0.0/tcp/63001 --listen=/ip4/0.0.0.0/udp/63001/quic-v1
 
-  # A node that bootstraps from a known peer (note the /p2p/<peerid> suffix)
-  govern mesh start --bootstrap=/ip4/203.0.113.10/udp/63001/quic-v1/p2p/12D3Koo...
-
-  # A NAT'd node that should reserve relay slots
-  govern mesh start --bootstrap=/ip4/203.0.113.10/udp/63001/quic-v1/p2p/12D3Koo... --private`,
+  # A NAT'd node that should reserve relay slots on public members
+  govern mesh start --private`,
 	Run: func(cmd *cobra.Command, args []string) {
-		if meshDataDir == "" {
-			homeDir, err := os.UserHomeDir()
-			if err != nil {
-				log.Fatal().Err(err).Msg("failed to get home directory")
-			}
-			meshDataDir = filepath.Join(homeDir, ".govern", "mesh-data")
-		}
+		meshDataDir = dataDirOrDefault()
 		if err := os.MkdirAll(meshDataDir, 0o700); err != nil {
 			log.Fatal().Err(err).Str("dir", meshDataDir).Msg("failed to create data directory")
+		}
+		jc, err := mesh.ReadJoinConfig(meshDataDir)
+		if err != nil {
+			log.Fatal().Err(err).Msg("failed to read join config")
+		}
+		if jc != nil {
+			if !cmd.Flags().Changed("cluster") {
+				meshCluster = jc.Cluster
+			}
+			if !cmd.Flags().Changed("seed") {
+				meshSeeds = jc.Seeds
+			}
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		cfg := mesh.Config{
-			ListenAddrs:    meshListenAddrs,
-			BootstrapPeers: meshBootstrap,
-			Rendezvous:     meshRendezvous,
-			DataDir:        meshDataDir,
-			Private:        meshPrivate,
+			ListenAddrs:  meshListenAddrs,
+			Seeds:        meshSeeds,
+			Cluster:      meshCluster,
+			DataDir:      meshDataDir,
+			Private:      meshPrivate,
+			DisableMDNS:  meshNoMDNS,
+			JobRetention: meshJobRetain,
 		}
 
 		service, err := mesh.NewService(ctx, cfg, log.Logger)
@@ -119,7 +139,7 @@ Examples:
 		log.Info().
 			Str("control", meshControlAddr).
 			Str("data_dir", meshDataDir).
-			Str("rendezvous", meshRendezvous).
+			Str("cluster", meshCluster).
 			Bool("private", meshPrivate).
 			Msg("mesh node started")
 
@@ -146,16 +166,20 @@ func init() {
 	meshCmd.AddCommand(startCmd)
 
 	startCmd.Flags().StringSliceVar(&meshListenAddrs, "listen", nil, "libp2p listen multiaddrs (default: TCP+QUIC on all interfaces, random port)")
-	startCmd.Flags().StringSliceVar(&meshBootstrap, "bootstrap", nil, "Bootstrap/relay peer multiaddrs (e.g. /ip4/.../udp/63001/quic-v1/p2p/12D3Koo...)")
-	startCmd.Flags().StringVar(&meshRendezvous, "rendezvous", "govern-mesh", "Rendezvous string; nodes sharing it form one mesh")
+	startCmd.Flags().StringSliceVar(&meshSeeds, "seed", nil, "Multiaddr of an existing member to join through (default: seeds from the join token)")
+	startCmd.Flags().StringVar(&meshCluster, "cluster", mesh.DefaultCluster, "Cluster name (default: from the join token, else \"govern\")")
 	startCmd.Flags().StringVar(&meshControlAddr, "control", "127.0.0.1:8008", "Local control socket address for the CLI")
-	startCmd.Flags().StringVar(&meshDataDir, "data-dir", "", "Data directory (holds the persistent node identity) (default: ~/.govern/mesh-data)")
+	startCmd.Flags().StringVar(&meshDataDir, "data-dir", "", "Data directory (node identity and members.json) (default: ~/.govern/mesh-data)")
 	startCmd.Flags().BoolVar(&meshPrivate, "private", false, "Hint that this node is behind NAT (reserve relay slots)")
+	startCmd.Flags().BoolVar(&meshNoMDNS, "no-mdns", false, "Disable mDNS discovery on the LAN")
+	startCmd.Flags().DurationVar(&meshJobRetain, "job-retention", mesh.DefaultJobRetention, "How long finished jobs (output and results) are kept in the data dir")
 
 	viper.BindPFlag("mesh.listen", startCmd.Flags().Lookup("listen"))
-	viper.BindPFlag("mesh.bootstrap", startCmd.Flags().Lookup("bootstrap"))
-	viper.BindPFlag("mesh.rendezvous", startCmd.Flags().Lookup("rendezvous"))
+	viper.BindPFlag("mesh.seed", startCmd.Flags().Lookup("seed"))
+	viper.BindPFlag("mesh.cluster", startCmd.Flags().Lookup("cluster"))
 	viper.BindPFlag("mesh.control", startCmd.Flags().Lookup("control"))
 	viper.BindPFlag("mesh.data-dir", startCmd.Flags().Lookup("data-dir"))
 	viper.BindPFlag("mesh.private", startCmd.Flags().Lookup("private"))
+	viper.BindPFlag("mesh.no-mdns", startCmd.Flags().Lookup("no-mdns"))
+	viper.BindPFlag("mesh.job-retention", startCmd.Flags().Lookup("job-retention"))
 }
